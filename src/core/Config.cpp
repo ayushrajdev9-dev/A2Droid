@@ -122,11 +122,11 @@ RuntimeConfig ConfigStore::defaultConfig() {
 }
 
 Result<void> ConfigStore::validate(const RuntimeConfig& cfg, std::uint32_t maxHostCores, std::uint64_t maxHostRamMiB) {
-    if (cfg.ramMiB < 512 || cfg.ramMiB > 65536) {
-        return Result<void>::err("invalid_ram", "RAM allocation must be between 512 MiB and 65536 MiB.");
-    }
-    if (maxHostRamMiB > 0 && cfg.ramMiB > maxHostRamMiB) {
-        return Result<void>::err("ram_exceeds_host", "Configured RAM exceeds total host RAM.");
+    // Resource overcommit is permitted in A2Droid 2.0; OvercommitAssessment warns users separately.
+    (void)maxHostCores;
+    (void)maxHostRamMiB;
+    if (cfg.ramMiB < 512 || cfg.ramMiB > 131072) {
+        return Result<void>::err("invalid_ram", "RAM allocation must be between 512 MiB and 131072 MiB.");
     }
     if (cfg.cpuCores < 1 || cfg.cpuCores > 128) {
         return Result<void>::err("invalid_cpu", "CPU core count must be between 1 and 128.");
@@ -136,9 +136,6 @@ Result<void> ConfigStore::validate(const RuntimeConfig& cfg, std::uint32_t maxHo
     }
     if (cfg.maxCrashRestarts > 5) {
         return Result<void>::err("invalid_restart_limit", "max_crash_restarts must be between 0 and 5.");
-    }
-    if (maxHostCores > 0 && cfg.cpuCores > maxHostCores) {
-        return Result<void>::err("cpu_exceeds_host", "Configured CPU cores exceed host logical cores.");
     }
     if (cfg.width < 320 || cfg.width > 7680 || cfg.height < 240 || cfg.height > 4320) {
         return Result<void>::err("invalid_resolution", "Resolution must be within 320x240 to 7680x4320.");

@@ -12,6 +12,9 @@ struct ResourceSnapshot {
 
     std::uint64_t systemTotalRamKiB = 0;
     std::uint64_t systemAvailableRamKiB = 0;
+    std::uint64_t systemSwapTotalKiB = 0;
+    std::uint64_t systemSwapFreeKiB = 0;
+    std::uint64_t systemCommittedAsKiB = 0;
 
     bool guestRunning = false;
     std::uint64_t guestRssKiB = 0;

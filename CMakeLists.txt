@@ -37,6 +37,11 @@ set(A2DROID_CORE_SOURCES
     src/core/Logger.cpp
     src/core/Config.cpp
     src/core/DeviceProfile.cpp
+    src/security/Sha256.cpp
+    src/images/ImageManager.cpp
+    src/snapshots/SnapshotManager.cpp
+    src/adb/AdbClient.cpp
+    src/instances/InstanceOps.cpp
     src/process/ProcessRunner.cpp
     src/process/ManagedProcess.cpp
     src/monitoring/ResourceMonitor.cpp
@@ -74,7 +79,7 @@ elseif(WIN32)
 endif()
 
 if(A2DROID_BUILD_UI)
-    find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets)
+    find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Network)
     qt_standard_project_setup()
 
     set(CMAKE_AUTOMOC ON)
@@ -85,6 +90,8 @@ if(A2DROID_BUILD_UI)
         ui/MainWindow.cpp
         ui/MainWindow.hpp
         ui/Theme.hpp
+        src/downloads/DownloadManager.hpp
+        src/downloads/DownloadManager.cpp
     )
     target_link_libraries(a2droid PRIVATE
         a2droid_core
@@ -92,8 +99,12 @@ if(A2DROID_BUILD_UI)
         Qt6::Core
         Qt6::Gui
         Qt6::Widgets
+        Qt6::Network
     )
-    target_include_directories(a2droid PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ui)
+    target_include_directories(a2droid PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
 endif()
 
 if(A2DROID_BUILD_TESTS)

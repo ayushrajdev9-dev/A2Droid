@@ -62,9 +62,14 @@ std::uint64_t readProcCpuTicks(const std::string& path) {
     return utime + stime;
 }
 
-void readSystemMemKiB(std::uint64_t& totalKiB, std::uint64_t& availableKiB) {
+void readSystemMemKiB(std::uint64_t& totalKiB, std::uint64_t& availableKiB,
+                      std::uint64_t& swapTotalKiB, std::uint64_t& swapFreeKiB,
+                      std::uint64_t& committedKiB) {
     totalKiB = 0;
     availableKiB = 0;
+    swapTotalKiB = 0;
+    swapFreeKiB = 0;
+    committedKiB = 0;
     std::ifstream in("/proc/meminfo");
     std::string line;
     while (std::getline(in, line)) {
@@ -74,9 +79,15 @@ void readSystemMemKiB(std::uint64_t& totalKiB, std::uint64_t& availableKiB) {
         } else if (line.rfind("MemAvailable:", 0) == 0) {
             std::istringstream iss(line.substr(13));
             iss >> availableKiB;
-        }
-        if (totalKiB > 0 && availableKiB > 0) {
-            break;
+        } else if (line.rfind("SwapTotal:", 0) == 0) {
+            std::istringstream iss(line.substr(10));
+            iss >> swapTotalKiB;
+        } else if (line.rfind("SwapFree:", 0) == 0) {
+            std::istringstream iss(line.substr(9));
+            iss >> swapFreeKiB;
+        } else if (line.rfind("Committed_AS:", 0) == 0) {
+            std::istringstream iss(line.substr(13));
+            iss >> committedKiB;
         }
     }
 }
@@ -161,7 +172,9 @@ ResourceSnapshot ResourceMonitor::sample(std::int64_t guestPid) {
 #else
     snap.hostProcessRssKiB = parseProcStatusKiB("/proc/self/status", "VmRSS:");
     snap.hostProcessPeakRssKiB = parseProcStatusKiB("/proc/self/status", "VmHWM:");
-    readSystemMemKiB(snap.systemTotalRamKiB, snap.systemAvailableRamKiB);
+    readSystemMemKiB(snap.systemTotalRamKiB, snap.systemAvailableRamKiB,
+                     snap.systemSwapTotalKiB, snap.systemSwapFreeKiB,
+                     snap.systemCommittedAsKiB);
 
     const std::uint64_t ticks = readProcCpuTicks("/proc/self/stat");
     const long hz = ::sysconf(_SC_CLK_TCK);

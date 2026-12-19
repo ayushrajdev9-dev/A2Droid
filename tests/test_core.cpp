@@ -30,10 +30,19 @@ TEST(ConfigTest, ValidationRejectsBadValues) {
 
     cfg = a2d::ConfigStore::defaultConfig();
     cfg.ramMiB = 16384;
+    // Intentional overcommit is allowed in A2Droid 2.0 (warned in OvercommitAssessment).
+    EXPECT_TRUE(a2d::ConfigStore::validate(cfg, 4, 8192).hasValue());
+
+    cfg = a2d::ConfigStore::defaultConfig();
+    cfg.ramMiB = 262144;
     EXPECT_FALSE(a2d::ConfigStore::validate(cfg, 4, 8192).hasValue());
 
     cfg = a2d::ConfigStore::defaultConfig();
     cfg.cpuCores = 16;
+    EXPECT_TRUE(a2d::ConfigStore::validate(cfg, 4, 8192).hasValue());
+
+    cfg = a2d::ConfigStore::defaultConfig();
+    cfg.cpuCores = 0;
     EXPECT_FALSE(a2d::ConfigStore::validate(cfg, 4, 8192).hasValue());
 
     cfg = a2d::ConfigStore::defaultConfig();

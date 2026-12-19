@@ -67,9 +67,9 @@ inline QIcon make(Kind kind, const QColor& color = QColor("#C6CEDB"), int size =
     switch (kind) {
     case Kind::Logo: {
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor("#E12D63"));
+        p.setBrush(QColor("#e78a53"));
         p.drawRoundedRect(rect(1.5, 1.5, 17, 17), 5.0 * u, 5.0 * u);
-        p.setPen(QPen(QColor("#FFFFFF"), 1.9 * u, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setPen(QPen(QColor("#121113"), 2.0 * u, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.setBrush(Qt::NoBrush);
         p.drawLine(pt(6, 14), pt(10, 5.5));
         p.drawLine(pt(10, 5.5), pt(14, 14));

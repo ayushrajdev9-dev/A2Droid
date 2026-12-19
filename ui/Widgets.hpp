@@ -31,17 +31,17 @@ protected:
         const bool on = isChecked();
         const bool en = isEnabled();
 
-        QColor bg = on ? QColor("#22C55E") : QColor("#272B35");
+        QColor bg = on ? QColor("#e78a53") : QColor("#222222");
         if (!en) {
-            bg = on ? QColor("#1C452C") : QColor("#1B1E25");
+            bg = on ? QColor("#6e432a") : QColor("#1a1a1a");
         }
-        p.setPen(QPen(on ? bg.lighter(115) : QColor("#353B48"), 1.0));
+        p.setPen(QPen(on ? QColor("#f0a476") : QColor("#333333"), 1.0));
         p.setBrush(bg);
         p.drawRoundedRect(track, 10.0, 10.0);
 
         const qreal knobD = 14.0;
         const qreal knobX = on ? (width() - knobD - 4.0) : 4.0;
-        QColor knob = en ? (on ? QColor("#FFFFFF") : QColor("#7E8696")) : QColor("#545B69");
+        QColor knob = en ? (on ? QColor("#121113") : QColor("#888888")) : QColor("#555555");
         p.setPen(Qt::NoPen);
         p.setBrush(knob);
         p.drawEllipse(QRectF(knobX, 4.0, knobD, knobD));
@@ -287,6 +287,139 @@ protected:
 
 private:
     bool selected_;
+};
+
+// 21st.dev Server Card meter: slim 6px threshold-tinted horizontal usage bar.
+// Source pattern: hirael.com/blocks/cloud/server-card (MIT).
+class UsageMeter final : public QWidget {
+    Q_OBJECT
+public:
+    explicit UsageMeter(const QString& label, double percent, QWidget* parent = nullptr)
+        : QWidget(parent), label_(label), percent_(std::clamp(percent, 0.0, 100.0)) {
+        setFixedHeight(28);
+    }
+
+    void setPercent(double percent) {
+        percent_ = std::clamp(percent, 0.0, 100.0);
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        QFont f = font();
+        f.setPointSize(9);
+        p.setFont(f);
+        p.setPen(QColor("#888888"));
+        p.drawText(QRectF(0, 0, width() * 0.65, 16), Qt::AlignLeft | Qt::AlignVCenter, label_);
+
+        p.setPen(QColor("#d4d4d4"));
+        p.drawText(QRectF(width() * 0.6, 0, width() * 0.4, 16), Qt::AlignRight | Qt::AlignVCenter,
+                   QString::number(static_cast<int>(percent_ + 0.5)) + "%");
+
+        const QRectF track(0, 20, width(), 6);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#222222"));
+        p.drawRoundedRect(track, 3.0, 3.0);
+
+        if (percent_ > 0.0) {
+            QColor fill("#5f8787"); // Darkmatter chart-1 teal
+            if (percent_ >= 90.0) {
+                fill = QColor("#e05d5d");
+            } else if (percent_ >= 75.0) {
+                fill = QColor("#e78a53"); // Darkmatter primary copper
+            }
+            const qreal fw = std::max(6.0, (percent_ / 100.0) * width());
+            p.setBrush(fill);
+            p.drawRoundedRect(QRectF(0, 20, fw, 6), 3.0, 3.0);
+        }
+    }
+
+private:
+    QString label_;
+    double percent_;
+};
+
+// 21st.dev Resource Usage semicircular radial arc gauge.
+// Source pattern: arhamkhnz/studio-blocks chart-04 (MIT).
+class RadialGauge final : public QWidget {
+    Q_OBJECT
+public:
+    RadialGauge(const QString& title, const QColor& accent, QWidget* parent = nullptr)
+        : QWidget(parent), title_(title), accent_(accent) {
+        setMinimumSize(190, 154);
+    }
+
+    void setValue(double percent, const QString& subtitle) {
+        percent_ = std::clamp(percent, 0.0, 100.0);
+        subtitle_ = subtitle;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        // Card container matching Darkmatter tokens
+        const QRectF card = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        p.setPen(QPen(QColor("#222222"), 1.0));
+        p.setBrush(QColor("#161517"));
+        p.drawRoundedRect(card, 12.0, 12.0);
+
+        // Title top-left
+        QFont tf = font();
+        tf.setPointSize(9);
+        tf.setWeight(QFont::Medium);
+        p.setFont(tf);
+        p.setPen(QColor("#888888"));
+        p.drawText(QRectF(16, 12, width() - 32, 18), Qt::AlignLeft | Qt::AlignVCenter, title_.toUpper());
+
+        // Semicircular arc geometry
+        const qreal diameter = std::min(static_cast<qreal>(width()) - 48.0, 134.0);
+        const qreal arcX = (width() - diameter) / 2.0;
+        const qreal arcY = 38.0;
+        const QRectF arcRect(arcX, arcY, diameter, diameter);
+
+        const qreal stroke = 11.0;
+        p.setPen(QPen(QColor("#222222"), stroke, Qt::SolidLine, Qt::RoundCap));
+        p.setBrush(Qt::NoBrush);
+        p.drawArc(arcRect, 0, 180 * 16);
+
+        if (percent_ > 0.0) {
+            QColor color = accent_;
+            if (percent_ >= 90.0) {
+                color = QColor("#e05d5d");
+            }
+            p.setPen(QPen(color, stroke, Qt::SolidLine, Qt::RoundCap));
+            const int span = static_cast<int>(-180.0 * 16.0 * (percent_ / 100.0));
+            p.drawArc(arcRect, 180 * 16, span);
+        }
+
+        // Centered monospace percentage inside semicircle
+        QFont vf("Fira Code");
+        vf.setPointSize(20);
+        vf.setWeight(QFont::DemiBold);
+        p.setFont(vf);
+        p.setPen(QColor("#e8e6e3"));
+        p.drawText(QRectF(0, arcY + diameter * 0.24, width(), 30), Qt::AlignCenter,
+                   QString::number(static_cast<int>(percent_ + 0.5)) + "%");
+
+        // Subtitle below baseline
+        QFont sf = font();
+        sf.setPointSize(9);
+        p.setFont(sf);
+        p.setPen(QColor("#888888"));
+        p.drawText(QRectF(12, height() - 32, width() - 24, 20), Qt::AlignCenter, subtitle_);
+    }
+
+private:
+    QString title_;
+    QColor accent_;
+    double percent_ = 0.0;
+    QString subtitle_ = "—";
 };
 
 } // namespace a2d::ui

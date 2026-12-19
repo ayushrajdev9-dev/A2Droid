@@ -6,6 +6,7 @@ add_executable(a2droid_tests
     test_process.cpp
     test_runtime.cpp
     test_phase2.cpp
+    test_v2.cpp
 )
 
 target_link_libraries(a2droid_tests PRIVATE
