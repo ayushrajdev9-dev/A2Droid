@@ -1,6 +1,7 @@
 #include "MainWindow.hpp"
 
 #include "Icons.hpp"
+#include "Widgets.hpp"
 #include "platform/CapabilityDetector.hpp"
 #include "runtime/QemuVmBackend.hpp"
 #include "runtime/linux/LinuxContainerBackend.hpp"
@@ -9,6 +10,8 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
+#include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -34,6 +37,7 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -53,6 +57,12 @@ QFrame* makeFrame(const char* cssClass, QWidget* parent = nullptr) {
     if (cssClass != nullptr) {
         f->setProperty("class", cssClass);
     }
+    return f;
+}
+
+QFrame* makeHairline(QWidget* parent = nullptr) {
+    auto* f = new QFrame(parent);
+    f->setProperty("class", "HairlineDivider");
     return f;
 }
 
@@ -85,15 +95,26 @@ const char* pillClassForStatus(CapabilityStatus st) {
     return "PillNeutral";
 }
 
+QColor dotColorForState(RuntimeState st) {
+    switch (st) {
+    case RuntimeState::Running:  return QColor("#22C55E");
+    case RuntimeState::Starting:
+    case RuntimeState::Stopping: return QColor("#F59E0B");
+    case RuntimeState::Error:    return QColor("#EF4444");
+    case RuntimeState::Stopped:  return QColor("#565E6E");
+    }
+    return QColor("#565E6E");
+}
+
 QString formatMiB(std::uint64_t kib) {
     return QString::number(static_cast<double>(kib) / 1024.0, 'f', 1) + " MiB";
 }
 
 QString backendShortLabel(BackendType b) {
     switch (b) {
-    case BackendType::LinuxContainer: return "Linux Container";
-    case BackendType::LinuxKvm:       return "Linux KVM";
-    case BackendType::WindowsQemu:    return "Windows WHPX";
+    case BackendType::LinuxContainer: return "Container";
+    case BackendType::LinuxKvm:       return "KVM";
+    case BackendType::WindowsQemu:    return "WHPX";
     case BackendType::Auto:           return "Auto";
     }
     return "Unknown";
@@ -102,8 +123,35 @@ QString backendShortLabel(BackendType b) {
 QLabel* makeGateNotice(const QString& text, QWidget* parent) {
     auto* l = makeLabel(text, "Muted", parent);
     l->setWordWrap(true);
-    l->setStyleSheet("background-color:#1D1A14; border:1px solid #4A3A20; border-radius:6px; padding:8px 10px; color:#E8C47C;");
+    l->setStyleSheet(
+        "background-color: rgba(245, 158, 11, 20);"
+        "border-radius: 7px;"
+        "padding: 9px 11px;"
+        "color: #E7C278;"
+        "font-size: 11px;"
+    );
     return l;
+}
+
+QWidget* makeSettingRow(const QString& title, const QString& desc, QWidget* control, QWidget* parent) {
+    auto* row = new QWidget(parent);
+    row->setStyleSheet("background: transparent;");
+    auto* lay = new QHBoxLayout(row);
+    lay->setContentsMargins(0, 10, 0, 10);
+    lay->setSpacing(16);
+
+    auto* left = new QVBoxLayout();
+    left->setSpacing(2);
+    auto* t = makeLabel(title, "SectionTitle", row);
+    left->addWidget(t);
+    if (!desc.isEmpty()) {
+        auto* d = makeLabel(desc, "Muted", row);
+        d->setWordWrap(true);
+        left->addWidget(d);
+    }
+    lay->addLayout(left, 1);
+    lay->addWidget(control, 0, Qt::AlignRight | Qt::AlignVCenter);
+    return row;
 }
 
 } // namespace
@@ -112,9 +160,9 @@ MainWindow::MainWindow(const AppPaths& paths, QWidget* parent)
     : QMainWindow(parent),
       paths_(paths),
       devicesFilePath_((std::filesystem::path(paths.configDir) / "devices.ini").string()) {
-    setWindowTitle("A2Droid Studio — Virtual Android Device Manager");
+    setWindowTitle("A2Droid");
     setWindowIcon(icons::make(icons::Kind::Logo, Qt::white, 32));
-    resize(1240, 780);
+    resize(1180, 760);
     setMinimumSize(640, 540);
 
     auto loaded = ConfigStore::load(paths_.configFile);
@@ -127,7 +175,6 @@ MainWindow::MainWindow(const AppPaths& paths, QWidget* parent)
     }
 
     caps_ = CapabilityDetector::detect();
-    // Keep conservative default RAM on low-memory hosts.
     if (!loaded && caps_.totalRamMiB > 0 && caps_.totalRamMiB < 4096) {
         config_.ramMiB = std::max<std::uint32_t>(1024, static_cast<std::uint32_t>(caps_.totalRamMiB / 2));
     }
@@ -144,9 +191,6 @@ MainWindow::MainWindow(const AppPaths& paths, QWidget* parent)
     updateSnapshotInfo();
     rebuildLogView();
 
-    const ResourceSnapshot initialSnap = monitor_.sample(0);
-    topRamLabel_->setText("Host " + formatMiB(initialSnap.hostProcessRssKiB));
-
     runtimeManager_.setStateListener([this](const RuntimeStatus& st) {
         QMetaObject::invokeMethod(this, [this, st]() {
             updateRuntimeStatusView(st);
@@ -159,12 +203,12 @@ MainWindow::MainWindow(const AppPaths& paths, QWidget* parent)
         }, Qt::QueuedConnection);
     });
 
-    // Event-driven: timer only ticks while Performance page is active and visible.
+    // Zero idle polling: timer runs only when Performance page is visible.
     monitorTimer_ = new QTimer(this);
     monitorTimer_->setInterval(1500);
     connect(monitorTimer_, &QTimer::timeout, this, &MainWindow::onRefreshResources);
 
-    A2D_LOG_INFO("ui", std::string("A2Droid Studio v") + A2DROID_VERSION_STR + " initialized");
+    A2D_LOG_INFO("ui", std::string("A2Droid v") + A2DROID_VERSION_STR + " initialized");
 }
 
 MainWindow::~MainWindow() {
@@ -176,6 +220,39 @@ MainWindow::~MainWindow() {
         logListenerId_ = 0;
     }
     runtimeManager_.setStateListener(nullptr);
+}
+
+void MainWindow::captureAllViews(const QString& outputDir) {
+    QDir().mkpath(outputDir);
+    auto save = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        repaint();
+        QCoreApplication::processEvents();
+        grab().save(outputDir + "/" + name);
+    };
+
+    navList_->setCurrentRow(kPageDevices);
+    save("01_devices.png");
+
+    navList_->setCurrentRow(kPageEmulator);
+    save("02_emulator.png");
+
+    onToolRailClicked(0); // Open GPS drawer
+    save("03_emulator_gps.png");
+    onToolRailClicked(0); // Close
+
+    navList_->setCurrentRow(kPageRuntime);
+    save("04_runtime.png");
+
+    navList_->setCurrentRow(kPagePerformance);
+    onRefreshResources();
+    save("05_performance.png");
+
+    navList_->setCurrentRow(kPageSettings);
+    save("06_settings.png");
+
+    navList_->setCurrentRow(kPageDiagnostics);
+    save("07_diagnostics.png");
 }
 
 void MainWindow::hideEvent(QHideEvent* event) {
@@ -199,7 +276,6 @@ void MainWindow::loadDevices() {
         return;
     }
 
-    // Seed with two clean default profiles (no fake running state, no user data touched).
     const auto templates = DeviceStore::builtinTemplates();
     DeviceProfile pixel = DeviceStore::createFromTemplate(templates[0], "Pixel 8 Dev", config_.dataDir);
     pixel.runtime = config_;
@@ -258,21 +334,21 @@ void MainWindow::buildUi() {
     body->setContentsMargins(0, 0, 0, 0);
     body->setSpacing(0);
 
-    // Left Navigation Rail
+    // Quiet Left Navigation Rail
     auto* sidebar = new QWidget(central);
     sidebar->setObjectName("Sidebar");
-    sidebar->setFixedWidth(174);
+    sidebar->setFixedWidth(182);
     auto* sideLay = new QVBoxLayout(sidebar);
-    sideLay->setContentsMargins(8, 10, 8, 12);
+    sideLay->setContentsMargins(0, 4, 0, 12);
     sideLay->setSpacing(8);
 
     navList_ = new QListWidget(sidebar);
     navList_->setObjectName("NavList");
-    navList_->setIconSize(QSize(17, 17));
+    navList_->setIconSize(QSize(16, 16));
 
     auto addNav = [&](const QString& label, icons::Kind icon) {
-        auto* item = new QListWidgetItem(icons::make(icon, QColor("#A5B0C4"), 17), label, navList_);
-        item->setSizeHint(QSize(0, 36));
+        auto* item = new QListWidgetItem(icons::make(icon, QColor("#8F98AA"), 16), label, navList_);
+        item->setSizeHint(QSize(0, 34));
     };
     addNav("Devices", icons::Kind::Devices);
     addNav("Emulator", icons::Kind::Emulator);
@@ -286,16 +362,17 @@ void MainWindow::buildUi() {
     auto* footer = new QFrame(sidebar);
     footer->setObjectName("SidebarFooter");
     auto* fLay = new QVBoxLayout(footer);
-    fLay->setContentsMargins(10, 10, 10, 2);
-    fLay->setSpacing(4);
-    sidebarStateLabel_ = makeLabel("Runtime: Stopped", "Muted", footer);
+    fLay->setContentsMargins(14, 12, 12, 0);
+    fLay->setSpacing(3);
+    sidebarStateLabel_ = makeLabel("Stopped", "SectionTitle", footer);
+    sidebarStateLabel_->setStyleSheet("font-size:11px; color:#A3AAB8; background:transparent;");
     sidebarHostSummary_ = makeLabel("", "Muted", footer);
     sidebarHostSummary_->setWordWrap(true);
+    sidebarHostSummary_->setStyleSheet("font-size:11px; color:#666E7E; background:transparent;");
     fLay->addWidget(sidebarStateLabel_);
     fLay->addWidget(sidebarHostSummary_);
     sideLay->addWidget(footer);
 
-    // Stacked pages
     pages_ = new QStackedWidget(central);
     pages_->addWidget(createDevicesPage());
     pages_->addWidget(createEmulatorPage());
@@ -317,45 +394,49 @@ QWidget* MainWindow::createTopBar() {
     bar->setObjectName("TopBar");
     bar->setFixedHeight(48);
     auto* lay = new QHBoxLayout(bar);
-    lay->setContentsMargins(12, 0, 12, 0);
+    lay->setContentsMargins(14, 0, 14, 0);
     lay->setSpacing(8);
 
     auto* logo = new QLabel(bar);
     logo->setPixmap(icons::make(icons::Kind::Logo, Qt::white, 22).pixmap(22, 22));
+    logo->setStyleSheet("background:transparent;");
     auto* brand = new QLabel("A2Droid", bar);
     brand->setObjectName("TopBrand");
+    auto* sep = new QLabel("/", bar);
+    sep->setObjectName("TopBreadcrumbSep");
+
+    topDevicePill_ = new QLabel("Pixel 8 Dev", bar);
+    topDevicePill_->setObjectName("ActiveDevicePill");
+    topDevicePill_->setMaximumWidth(160);
+
+    topStateDot_ = new StatusDot(dotColorForState(RuntimeState::Stopped), false, bar);
+    topStatePill_ = makeLabel("Stopped", "Muted", bar);
+    topStatePill_->setStyleSheet("font-size:11px; color:#8A92A3; background:transparent;");
+
+    topBackendPill_ = makeLabel("KVM", "PillNeutral", bar);
+    topBackendPill_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+
     lay->addWidget(logo, 0, Qt::AlignVCenter);
     lay->addWidget(brand, 0, Qt::AlignVCenter);
-
-    topDevicePill_ = new QLabel("No Device", bar);
-    topDevicePill_->setObjectName("ActiveDevicePill");
-    topDevicePill_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    topDevicePill_->setMaximumWidth(150);
+    lay->addWidget(sep, 0, Qt::AlignVCenter);
     lay->addWidget(topDevicePill_, 0, Qt::AlignVCenter);
-
-    topBackendPill_ = makeLabel("Auto", "PillInfo", bar);
-    topBackendPill_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    topStatePill_ = makeLabel("STOPPED", "PillNeutral", bar);
-    topStatePill_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    lay->addWidget(topBackendPill_, 0, Qt::AlignVCenter);
+    lay->addSpacing(4);
+    lay->addWidget(topStateDot_, 0, Qt::AlignVCenter);
     lay->addWidget(topStatePill_, 0, Qt::AlignVCenter);
+    lay->addWidget(topBackendPill_, 0, Qt::AlignVCenter);
 
     lay->addStretch(1);
 
-    topRamLabel_ = new QLabel("Host —", bar);
-    topRamLabel_->setObjectName("TopMetric");
-    topRamLabel_->setVisible(false); // Shown on Performance screen & sidebar footer to avoid crowding narrow tiles
-    lay->addWidget(topRamLabel_, 0, Qt::AlignVCenter);
-
-    topStartBtn_ = new QPushButton(icons::make(icons::Kind::Play, QColor("#FFFFFF"), 13), "Start", bar);
+    topStartBtn_ = new QPushButton(icons::make(icons::Kind::Play, QColor("#0D0F13"), 12), "Start", bar);
     topStartBtn_->setProperty("class", "Primary");
-    topStartBtn_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    topStopBtn_ = new QPushButton(icons::make(icons::Kind::Stop, QColor("#FFFFFF"), 12), "Stop", bar);
+    topStartBtn_->setFixedHeight(28);
+    topStopBtn_ = new QPushButton(icons::make(icons::Kind::Stop, QColor("#F87171"), 11), "Stop", bar);
     topStopBtn_->setProperty("class", "Danger");
-    topStopBtn_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    topRestartBtn_ = new QPushButton(icons::make(icons::Kind::Restart, QColor("#DCE2EC"), 13), "", bar);
-    topRestartBtn_->setToolTip("Restart Active Device");
-    topRestartBtn_->setFixedSize(32, 28);
+    topStopBtn_->setFixedHeight(28);
+    topRestartBtn_ = new QPushButton(icons::make(icons::Kind::Restart, QColor("#9AA2B2"), 13), "", bar);
+    topRestartBtn_->setProperty("class", "Ghost");
+    topRestartBtn_->setToolTip("Restart Device");
+    topRestartBtn_->setFixedSize(28, 28);
 
     lay->addWidget(topStartBtn_, 0, Qt::AlignVCenter);
     lay->addWidget(topStopBtn_, 0, Qt::AlignVCenter);
@@ -370,43 +451,43 @@ QWidget* MainWindow::createTopBar() {
 QWidget* MainWindow::createDevicesPage() {
     auto* page = new QWidget(this);
     auto* lay = new QVBoxLayout(page);
-    lay->setContentsMargins(20, 18, 20, 16);
-    lay->setSpacing(12);
+    lay->setContentsMargins(28, 24, 28, 0);
+    lay->setSpacing(14);
 
-    // Header row (no crowding — search sits cleanly below)
+    // Header row — clean, breathable
     auto* hdr = new QHBoxLayout();
     hdr->setSpacing(8);
-    hdr->addWidget(makeLabel("Virtual Devices", "PageTitle", page));
+    hdr->addWidget(makeLabel("Devices", "PageTitle", page));
     hdr->addStretch(1);
 
-    auto* refreshBtn = new QPushButton(icons::make(icons::Kind::Refresh, QColor("#C6CEDB"), 13), "Re-probe", page);
+    auto* refreshBtn = new QPushButton(icons::make(icons::Kind::Refresh, QColor("#9AA2B2"), 13), "Refresh", page);
+    refreshBtn->setProperty("class", "Ghost");
     auto* newBtn = new QPushButton(icons::make(icons::Kind::Plus, QColor("#FFFFFF"), 13), "New Device", page);
-    newBtn->setProperty("class", "Primary");
-    refreshBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    newBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    newBtn->setProperty("class", "Accent");
+    newBtn->setFixedHeight(30);
     hdr->addWidget(refreshBtn);
     hdr->addWidget(newBtn);
     lay->addLayout(hdr);
 
     devSearchEdit_ = new QLineEdit(page);
-    devSearchEdit_->setPlaceholderText("Search virtual devices by name or template…");
+    devSearchEdit_->setPlaceholderText("Search devices by name or template…");
     devSearchEdit_->setClearButtonEnabled(true);
     lay->addWidget(devSearchEdit_);
 
-    // Inline New Device Wizard Panel
-    newDevPanel_ = makeFrame("Surface", page);
+    // Inline collapsible New Device panel (no awkward modal)
+    newDevPanel_ = makeFrame("Panel", page);
     newDevPanel_->setVisible(false);
     auto* nLay = new QVBoxLayout(newDevPanel_);
-    nLay->setContentsMargins(14, 12, 14, 12);
+    nLay->setContentsMargins(16, 14, 16, 14);
     nLay->setSpacing(10);
-    nLay->addWidget(makeLabel("Create Virtual Device from Template", "SectionTitle", newDevPanel_));
+    nLay->addWidget(makeLabel("New Virtual Device", "SectionTitle", newDevPanel_));
 
     auto* form = new QFormLayout();
     form->setSpacing(8);
     newDevTemplateCombo_ = new QComboBox(newDevPanel_);
     for (const auto& t : DeviceStore::builtinTemplates()) {
         newDevTemplateCombo_->addItem(
-            QString("%1 — %2×%3 (%4)").arg(
+            QString("%1 · %2×%3 (%4)").arg(
                 QString::fromStdString(t.name),
                 QString::number(t.runtime.width),
                 QString::number(t.runtime.height),
@@ -415,7 +496,7 @@ QWidget* MainWindow::createDevicesPage() {
         );
     }
     newDevNameEdit_ = new QLineEdit(newDevPanel_);
-    newDevNameEdit_->setPlaceholderText("Device name (e.g. Pixel 8 Test)");
+    newDevNameEdit_->setPlaceholderText("e.g. Pixel 8 QA");
     auto* specRow = new QHBoxLayout();
     newDevRamSpin_ = new QSpinBox(newDevPanel_);
     newDevRamSpin_->setRange(512, 65536);
@@ -442,49 +523,52 @@ QWidget* MainWindow::createDevicesPage() {
     auto* nBtns = new QHBoxLayout();
     nBtns->addStretch();
     auto* cancelNewBtn = new QPushButton("Cancel", newDevPanel_);
-    auto* createBtn = new QPushButton("Create Device", newDevPanel_);
+    cancelNewBtn->setProperty("class", "Ghost");
+    auto* createBtn = new QPushButton("Create", newDevPanel_);
     createBtn->setProperty("class", "Primary");
     nBtns->addWidget(cancelNewBtn);
     nBtns->addWidget(createBtn);
     nLay->addLayout(nBtns);
     lay->addWidget(newDevPanel_);
 
-    // Genymotion-style Device Cards Scroll Area (never clips horizontally at any width!)
+    // Borderless hairline list of visual device rows
     auto* scroll = new QScrollArea(page);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
     devListContainer_ = new QWidget(scroll);
+    devListContainer_->setObjectName("DeviceListWrap");
     devListLayout_ = new QVBoxLayout(devListContainer_);
-    devListLayout_->setContentsMargins(0, 2, 2, 2);
-    devListLayout_->setSpacing(8);
+    devListLayout_->setContentsMargins(0, 0, 2, 16);
+    devListLayout_->setSpacing(4);
     scroll->setWidget(devListContainer_);
     lay->addWidget(scroll, 1);
 
-    // Compact bottom action bar for active device
-    auto* actionBar = makeFrame("SubSurface", page);
-    auto* aOuter = new QVBoxLayout(actionBar);
-    aOuter->setContentsMargins(12, 10, 12, 10);
-    aOuter->setSpacing(8);
+    // Quiet bottom action bar (no heavy outer card border!)
+    auto* strip = makeFrame("QuietStrip", page);
+    auto* sLay = new QHBoxLayout(strip);
+    sLay->setContentsMargins(0, 12, 0, 14);
+    sLay->setSpacing(6);
 
-    devSummaryLabel_ = makeLabel("Select a virtual device.", "Muted", actionBar);
-    devSummaryLabel_->setWordWrap(true);
-    aOuter->addWidget(devSummaryLabel_);
+    devSummaryLabel_ = makeLabel("", "Muted", strip);
+    devSummaryLabel_->setStyleSheet("font-size:11px; color:#777F90; background:transparent;");
+    devLaunchBtn_ = new QPushButton(icons::make(icons::Kind::Emulator, QColor("#C6CEDB"), 13), "Open", strip);
+    devLaunchBtn_->setProperty("class", "Ghost");
+    auto* cfgBtn = new QPushButton(icons::make(icons::Kind::Settings, QColor("#C6CEDB"), 13), "Configure", strip);
+    cfgBtn->setProperty("class", "Ghost");
+    devCloneBtn_ = new QPushButton(icons::make(icons::Kind::Clone, QColor("#C6CEDB"), 13), "Clone", strip);
+    devCloneBtn_->setProperty("class", "Ghost");
+    devDeleteBtn_ = new QPushButton(icons::make(icons::Kind::Trash, QColor("#F87171"), 13), "Delete", strip);
+    devDeleteBtn_->setProperty("class", "Ghost");
+    devDeleteBtn_->setStyleSheet("color:#F87171;");
 
-    auto* aLay = new QHBoxLayout();
-    aLay->setSpacing(8);
-    devLaunchBtn_ = new QPushButton(icons::make(icons::Kind::Emulator, QColor("#C6CEDB"), 13), "Open Emulator", actionBar);
-    auto* cfgBtn = new QPushButton(icons::make(icons::Kind::Settings, QColor("#C6CEDB"), 13), "Configure", actionBar);
-    devCloneBtn_ = new QPushButton(icons::make(icons::Kind::Clone, QColor("#C6CEDB"), 13), "Clone", actionBar);
-    devDeleteBtn_ = new QPushButton(icons::make(icons::Kind::Trash, QColor("#F48A8A"), 13), "Delete", actionBar);
-    aLay->addWidget(devLaunchBtn_);
-    aLay->addWidget(cfgBtn);
-    aLay->addWidget(devCloneBtn_);
-    aLay->addStretch(1);
-    aLay->addWidget(devDeleteBtn_);
-    aOuter->addLayout(aLay);
-    lay->addWidget(actionBar);
+    sLay->addWidget(devSummaryLabel_, 1);
+    sLay->addWidget(devLaunchBtn_);
+    sLay->addWidget(cfgBtn);
+    sLay->addWidget(devCloneBtn_);
+    sLay->addWidget(devDeleteBtn_);
+    lay->addWidget(strip);
 
     connect(newBtn, &QPushButton::clicked, this, &MainWindow::onToggleNewDevicePanel);
     connect(cancelNewBtn, &QPushButton::clicked, this, &MainWindow::onToggleNewDevicePanel);
@@ -504,104 +588,101 @@ QWidget* MainWindow::createEmulatorPage() {
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
 
-    // Center stage + bottom nav controls
-    auto* centerWrap = new QWidget(page);
-    auto* cLay = new QVBoxLayout(centerWrap);
-    cLay->setContentsMargins(20, 16, 20, 16);
-    cLay->setSpacing(12);
+    // Dot-grid Studio Canvas + hardware-modeled DeviceChassis
+    auto* stage = new StudioBackdrop(page);
+    auto* cLay = new QVBoxLayout(stage);
+    cLay->setContentsMargins(20, 20, 20, 16);
+    cLay->setSpacing(14);
+    cLay->addStretch(1);
 
-    auto* stage = new QFrame(centerWrap);
-    stage->setObjectName("DeviceStage");
-    auto* stageLay = new QVBoxLayout(stage);
-    stageLay->setAlignment(Qt::AlignCenter);
-
-    phoneBezel_ = new QFrame(stage);
-    phoneBezel_->setObjectName("PhoneBezel");
+    phoneBezel_ = new DeviceChassis(stage);
     auto* bzLay = new QVBoxLayout(phoneBezel_);
-    bzLay->setContentsMargins(10, 18, 10, 16);
-    bzLay->setSpacing(0);
+    bzLay->setContentsMargins(12, 26, 12, 16);
 
     phoneScreen_ = new QFrame(phoneBezel_);
     phoneScreen_->setObjectName("PhoneScreen");
     auto* scLay = new QVBoxLayout(phoneScreen_);
     scLay->setAlignment(Qt::AlignCenter);
-    scLay->setContentsMargins(18, 18, 18, 18);
+    scLay->setContentsMargins(22, 22, 22, 22);
     scLay->setSpacing(10);
 
     emuScreenBadge_ = makeLabel("OFFLINE", "PillNeutral", phoneScreen_);
-    emuScreenBadge_->setAlignment(Qt::AlignCenter);
-    emuScreenBadge_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
-    emuScreenTitle_ = makeLabel("Pixel 8 Dev", "SectionTitle", phoneScreen_);
+    emuScreenTitle_ = makeLabel("Pixel 8 Dev", "PageTitle", phoneScreen_);
     emuScreenTitle_->setAlignment(Qt::AlignCenter);
+    emuScreenTitle_->setStyleSheet("font-size:17px; font-weight:600; color:#F2F4F8; background:transparent;");
     emuScreenDetail_ = makeLabel(
-        "No active Android display attached.\nConfigure a compatible disk image or rootfs, then press Start.",
+        "No disk image attached.\nConfigure an Android image or rootfs, then press Start.",
         "Muted",
         phoneScreen_
     );
     emuScreenDetail_->setAlignment(Qt::AlignCenter);
     emuScreenDetail_->setWordWrap(true);
 
-    auto* screenStartBtn = new QPushButton(icons::make(icons::Kind::Play, QColor("#FFFFFF"), 14), "Start Device", phoneScreen_);
+    auto* screenStartBtn = new QPushButton(icons::make(icons::Kind::Play, QColor("#0D0F13"), 12), "Start Device", phoneScreen_);
     screenStartBtn->setProperty("class", "Primary");
-    auto* openPreflightBtn = new QPushButton("View Preflight", phoneScreen_);
+    screenStartBtn->setFixedHeight(32);
+    auto* openPreflightBtn = new QPushButton("Preflight Checks", phoneScreen_);
+    openPreflightBtn->setProperty("class", "Ghost");
 
     scLay->addWidget(emuScreenBadge_, 0, Qt::AlignCenter);
+    scLay->addSpacing(4);
     scLay->addWidget(emuScreenTitle_);
     scLay->addWidget(emuScreenDetail_);
-    scLay->addSpacing(6);
+    scLay->addSpacing(10);
     scLay->addWidget(screenStartBtn, 0, Qt::AlignCenter);
     scLay->addWidget(openPreflightBtn, 0, Qt::AlignCenter);
     bzLay->addWidget(phoneScreen_, 1);
-    stageLay->addWidget(phoneBezel_, 0, Qt::AlignCenter);
-    cLay->addWidget(stage, 1);
+    cLay->addWidget(phoneBezel_, 0, Qt::AlignCenter);
+    cLay->addStretch(1);
 
-    // Bottom Android hardware bar
-    auto* navBar = new QFrame(centerWrap);
-    navBar->setObjectName("NavControlsBar");
-    auto* nbLay = new QHBoxLayout(navBar);
-    nbLay->setContentsMargins(12, 6, 12, 6);
-    nbLay->setSpacing(6);
+    // Floating rounded Android hardware dock
+    auto* dock = new QFrame(stage);
+    dock->setObjectName("NavDock");
+    dock->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    auto* dLay = new QHBoxLayout(dock);
+    dLay->setContentsMargins(10, 5, 10, 5);
+    dLay->setSpacing(4);
 
-    auto addHardwareBtn = [&](icons::Kind k, const QString& tip) {
-        auto* b = new QPushButton(icons::make(k, QColor("#C6CEDB"), 16), "", navBar);
+    auto addDockBtn = [&](icons::Kind k, const QString& tip) {
+        auto* b = new QPushButton(icons::make(k, QColor("#B4BAC6"), 16), "", dock);
         b->setProperty("class", "Ghost");
         b->setToolTip(tip);
-        b->setFixedSize(36, 30);
+        b->setFixedSize(34, 30);
         return b;
     };
 
-    auto* rotateBtn = addHardwareBtn(icons::Kind::Rotate, "Rotate Preview Orientation");
-    auto* volDownBtn = addHardwareBtn(icons::Kind::VolDown, "Volume Down (requires Phase 3 ADB)");
-    auto* volUpBtn = addHardwareBtn(icons::Kind::VolUp, "Volume Up (requires Phase 3 ADB)");
-    auto* backBtn = addHardwareBtn(icons::Kind::Back, "Android Back (requires Phase 3 ADB)");
-    auto* homeBtn = addHardwareBtn(icons::Kind::Home, "Android Home (requires Phase 3 ADB)");
-    auto* recBtn = addHardwareBtn(icons::Kind::Recents, "Android Recents (requires Phase 3 ADB)");
-    auto* pwrBtn = addHardwareBtn(icons::Kind::Power, "Power / ACPI Shutdown");
+    auto* rotateBtn = addDockBtn(icons::Kind::Rotate, "Rotate Preview Orientation");
+    auto* volDownBtn = addDockBtn(icons::Kind::VolDown, "Volume Down (Phase 3 ADB)");
+    auto* volUpBtn = addDockBtn(icons::Kind::VolUp, "Volume Up (Phase 3 ADB)");
+    auto* backBtn = addDockBtn(icons::Kind::Back, "Back (Phase 3 ADB)");
+    auto* homeBtn = addDockBtn(icons::Kind::Home, "Home (Phase 3 ADB)");
+    auto* recBtn = addDockBtn(icons::Kind::Recents, "Recents (Phase 3 ADB)");
+    auto* pwrBtn = addDockBtn(icons::Kind::Power, "Start / ACPI Shutdown");
 
-    nbLay->addWidget(rotateBtn);
-    nbLay->addWidget(volDownBtn);
-    nbLay->addWidget(volUpBtn);
-    nbLay->addStretch();
-    nbLay->addWidget(backBtn);
-    nbLay->addWidget(homeBtn);
-    nbLay->addWidget(recBtn);
-    nbLay->addStretch();
-    nbLay->addWidget(pwrBtn);
+    dLay->addWidget(rotateBtn);
+    dLay->addWidget(volDownBtn);
+    dLay->addWidget(volUpBtn);
+    dLay->addSpacing(10);
+    dLay->addWidget(backBtn);
+    dLay->addWidget(homeBtn);
+    dLay->addWidget(recBtn);
+    dLay->addSpacing(10);
+    dLay->addWidget(pwrBtn);
 
-    emuFooterNote_ = makeLabel("Preview only · Phase 4 attaches live guest display", "Muted", centerWrap);
+    emuFooterNote_ = makeLabel("Hardware chassis preview · Live guest display attaches in Phase 4", "Muted", stage);
     emuFooterNote_->setAlignment(Qt::AlignCenter);
-    cLay->addWidget(navBar);
+    emuFooterNote_->setStyleSheet("font-size:11px; color:#5F6675; background:transparent;");
+    cLay->addWidget(dock, 0, Qt::AlignCenter);
     cLay->addWidget(emuFooterNote_);
 
-    // Right inspector drawer (collapsible)
     QWidget* drawer = createToolDrawer();
 
-    // Genymotion-style 46px vertical tool rail
+    // Right vertical Genymotion tool rail
     auto* strip = new QFrame(page);
     strip->setObjectName("ToolStrip");
     strip->setFixedWidth(48);
     auto* sLay = new QVBoxLayout(strip);
-    sLay->setContentsMargins(6, 10, 6, 10);
+    sLay->setContentsMargins(6, 12, 6, 12);
     sLay->setSpacing(6);
 
     toolRailGroup_ = new QButtonGroup(this);
@@ -613,16 +694,16 @@ QWidget* MainWindow::createEmulatorPage() {
         {1, icons::Kind::Battery,  "Battery & Power"},
         {2, icons::Kind::Network,  "Network & Cellular"},
         {3, icons::Kind::Camera,   "Camera & Media"},
-        {4, icons::Kind::Sensors,  "Sensors & Identifiers"},
+        {4, icons::Kind::Sensors,  "Sensors & IDs"},
         {5, icons::Kind::Apps,     "Apps & APK Installer"},
-        {6, icons::Kind::Files,    "File Transfer & Clipboard"},
+        {6, icons::Kind::Files,    "Files & Clipboard"},
         {7, icons::Kind::Snapshot, "Storage & Snapshots"},
     };
     for (const auto& t : tools) {
         auto* btn = new QToolButton(strip);
         btn->setProperty("class", "RailBtn");
-        btn->setIcon(icons::make(t.icon, QColor("#C6CEDB"), 18));
-        btn->setIconSize(QSize(18, 18));
+        btn->setIcon(icons::make(t.icon, QColor("#A5AEBF"), 17));
+        btn->setIconSize(QSize(17, 17));
         btn->setToolTip(t.tip);
         btn->setCheckable(true);
         btn->setFixedSize(34, 34);
@@ -631,7 +712,7 @@ QWidget* MainWindow::createEmulatorPage() {
     }
     sLay->addStretch();
 
-    root->addWidget(centerWrap, 1);
+    root->addWidget(stage, 1);
     root->addWidget(drawer);
     root->addWidget(strip);
 
@@ -652,12 +733,12 @@ QWidget* MainWindow::createEmulatorPage() {
 QWidget* MainWindow::createToolDrawer() {
     toolDrawer_ = new QFrame(this);
     toolDrawer_->setObjectName("ToolDrawer");
-    toolDrawer_->setFixedWidth(290);
+    toolDrawer_->setFixedWidth(264);
     toolDrawer_->setVisible(false);
 
     auto* dLay = new QVBoxLayout(toolDrawer_);
-    dLay->setContentsMargins(14, 14, 14, 14);
-    dLay->setSpacing(10);
+    dLay->setContentsMargins(16, 16, 16, 16);
+    dLay->setSpacing(12);
 
     auto* hdr = new QHBoxLayout();
     toolDrawerTitle_ = makeLabel("GPS & Location", "SectionTitle", toolDrawer_);
@@ -673,10 +754,11 @@ QWidget* MainWindow::createToolDrawer() {
     // 0: GPS
     {
         auto* w = new QWidget();
+        w->setStyleSheet("background:transparent;");
         auto* f = new QVBoxLayout(w);
         f->setContentsMargins(0, 0, 0, 0);
-        f->setSpacing(8);
-        f->addWidget(makeGateNotice("Values staged locally. Live GPS injection requires Phase 3 ADB/agent bridge.", w));
+        f->setSpacing(10);
+        f->addWidget(makeGateNotice("Staged locally. Live GPS injection requires Phase 3 ADB bridge.", w));
         gpsPresetCombo_ = new QComboBox(w);
         gpsPresetCombo_->addItems({"Custom", "San Francisco", "New York", "London", "Tokyo", "Bengaluru"});
         gpsLatSpin_ = new QDoubleSpinBox(w);
@@ -688,9 +770,10 @@ QWidget* MainWindow::createToolDrawer() {
         gpsLonSpin_->setDecimals(5);
         gpsLonSpin_->setValue(-122.41940);
         auto* form = new QFormLayout();
+        form->setSpacing(8);
         form->addRow("Preset", gpsPresetCombo_);
-        form->addRow("Latitude", gpsLatSpin_);
-        form->addRow("Longitude", gpsLonSpin_);
+        form->addRow("Lat", gpsLatSpin_);
+        form->addRow("Lon", gpsLonSpin_);
         f->addLayout(form);
         auto* apply = new QPushButton("Apply Location", w);
         apply->setEnabled(false);
@@ -703,11 +786,12 @@ QWidget* MainWindow::createToolDrawer() {
     // 1: Battery
     {
         auto* w = new QWidget();
+        w->setStyleSheet("background:transparent;");
         auto* f = new QVBoxLayout(w);
         f->setContentsMargins(0, 0, 0, 0);
-        f->setSpacing(8);
-        f->addWidget(makeGateNotice("Battery simulation requires live ADB/agent bridge (Phase 3).", w));
-        batteryValLabel_ = makeLabel("Charge Level: 85%", "SectionTitle", w);
+        f->setSpacing(10);
+        f->addWidget(makeGateNotice("Battery simulation activates with Phase 3 ADB bridge.", w));
+        batteryValLabel_ = makeLabel("Charge: 85%", "SectionTitle", w);
         batterySlider_ = new QSlider(Qt::Horizontal, w);
         batterySlider_->setRange(0, 100);
         batterySlider_->setValue(85);
@@ -720,22 +804,24 @@ QWidget* MainWindow::createToolDrawer() {
         f->addStretch();
         toolDrawerPages_->addWidget(w);
         connect(batterySlider_, &QSlider::valueChanged, this, [this](int v) {
-            batteryValLabel_->setText(QString("Charge Level: %1%").arg(v));
+            batteryValLabel_->setText(QString("Charge: %1%").arg(v));
         });
     }
 
     // 2: Network
     {
         auto* w = new QWidget();
+        w->setStyleSheet("background:transparent;");
         auto* f = new QVBoxLayout(w);
         f->setContentsMargins(0, 0, 0, 0);
-        f->setSpacing(8);
-        f->addWidget(makeGateNotice("Live traffic shaping requires Phase 3 guest network control.", w));
+        f->setSpacing(10);
+        f->addWidget(makeGateNotice("Traffic shaping activates with Phase 3 guest agent.", w));
         auto* profile = new QComboBox(w);
         profile->addItems({"Full Speed (VirtIO)", "4G LTE", "3G HSPA+", "Edge", "GPRS", "Offline"});
         auto* signal = new QComboBox(w);
         signal->addItems({"Excellent (4/4)", "Good (3/4)", "Moderate (2/4)", "Poor (1/4)", "None"});
         auto* form = new QFormLayout();
+        form->setSpacing(8);
         form->addRow("Profile", profile);
         form->addRow("Signal", signal);
         f->addLayout(form);
@@ -746,15 +832,17 @@ QWidget* MainWindow::createToolDrawer() {
     // 3: Camera
     {
         auto* w = new QWidget();
+        w->setStyleSheet("background:transparent;");
         auto* f = new QVBoxLayout(w);
         f->setContentsMargins(0, 0, 0, 0);
-        f->setSpacing(8);
-        f->addWidget(makeGateNotice("Camera passthrough (v4l2 / MediaFoundation) is not wired yet.", w));
+        f->setSpacing(10);
+        f->addWidget(makeGateNotice("Camera passthrough (v4l2 / MediaFoundation) pending.", w));
         auto* front = new QComboBox(w);
         front->addItems({"Disabled", "Test Pattern"});
         auto* rear = new QComboBox(w);
         rear->addItems({"Disabled", "Test Pattern"});
         auto* form = new QFormLayout();
+        form->setSpacing(8);
         form->addRow("Front", front);
         form->addRow("Rear", rear);
         f->addLayout(form);
@@ -762,19 +850,20 @@ QWidget* MainWindow::createToolDrawer() {
         toolDrawerPages_->addWidget(w);
     }
 
-    // 4: Sensors & IDs
+    // 4: Sensors
     {
         auto* w = new QWidget();
+        w->setStyleSheet("background:transparent;");
         auto* f = new QVBoxLayout(w);
         f->setContentsMargins(0, 0, 0, 0);
-        f->setSpacing(8);
+        f->setSpacing(10);
         f->addWidget(makeGateNotice("Sensor injection requires Phase 3 guest agent.", w));
         auto* rotBtn = new QPushButton(icons::make(icons::Kind::Rotate, QColor("#C6CEDB"), 14), "Rotate Preview", w);
         f->addWidget(rotBtn);
         auto* imei = new QLineEdit("000000000000000", w);
         imei->setReadOnly(true);
         auto* form = new QFormLayout();
-        form->addRow("Staged IMEI", imei);
+        form->addRow("IMEI", imei);
         f->addLayout(form);
         f->addStretch();
         toolDrawerPages_->addWidget(w);
@@ -784,14 +873,15 @@ QWidget* MainWindow::createToolDrawer() {
     // 5: Apps & APK
     {
         auto* w = new QWidget();
+        w->setStyleSheet("background:transparent;");
         auto* f = new QVBoxLayout(w);
         f->setContentsMargins(0, 0, 0, 0);
-        f->setSpacing(8);
-        f->addWidget(makeGateNotice("APK install/uninstall & app list activate once ADB integration ships in Phase 3.", w));
+        f->setSpacing(10);
+        f->addWidget(makeGateNotice("APK install/uninstall activates with Phase 3 ADB.", w));
         apkPathEdit_ = new QLineEdit(w);
         apkPathEdit_->setPlaceholderText("Select .apk package…");
         auto* browse = new QPushButton(icons::make(icons::Kind::Folder, QColor("#C6CEDB"), 14), "Browse APK…", w);
-        auto* install = new QPushButton("Install APK (Phase 3)", w);
+        auto* install = new QPushButton("Install APK", w);
         install->setEnabled(false);
         f->addWidget(apkPathEdit_);
         f->addWidget(browse);
@@ -804,30 +894,32 @@ QWidget* MainWindow::createToolDrawer() {
     // 6: Files & Clipboard
     {
         auto* w = new QWidget();
+        w->setStyleSheet("background:transparent;");
         auto* f = new QVBoxLayout(w);
         f->setContentsMargins(0, 0, 0, 0);
-        f->setSpacing(8);
-        f->addWidget(makeGateNotice("ADB push/pull and host clipboard sync ship in Phase 3.", w));
-        auto* clipCheck = new QCheckBox("Sync host clipboard (Phase 3)", w);
-        clipCheck->setEnabled(false);
-        f->addWidget(clipCheck);
+        f->setSpacing(10);
+        f->addWidget(makeGateNotice("ADB push/pull and clipboard sync ship in Phase 3.", w));
+        auto* clipRow = makeSettingRow("Clipboard Sync", "Phase 3", new ToggleSwitch(w), w);
+        clipRow->setEnabled(false);
+        f->addWidget(clipRow);
         f->addStretch();
         toolDrawerPages_->addWidget(w);
     }
 
-    // 7: Snapshots & Persistent Storage
+    // 7: Snapshots
     {
         auto* w = new QWidget();
+        w->setStyleSheet("background:transparent;");
         auto* f = new QVBoxLayout(w);
         f->setContentsMargins(0, 0, 0, 0);
-        f->setSpacing(8);
+        f->setSpacing(10);
         snapshotStatusLabel_ = makeLabel("Checking userdata.qcow2…", "Muted", w);
         snapshotStatusLabel_->setWordWrap(true);
         f->addWidget(snapshotStatusLabel_);
-        f->addWidget(makeGateNotice("A2Droid never overwrites an existing userdata.qcow2. Snapshot UI commands arrive next.", w));
-        auto* createSnap = new QPushButton("Create Snapshot (Pending)", w);
-        createSnap->setEnabled(false);
-        f->addWidget(createSnap);
+        f->addWidget(makeGateNotice("Existing userdata.qcow2 is never overwritten.", w));
+        auto* snapBtn = new QPushButton("Create Snapshot", w);
+        snapBtn->setEnabled(false);
+        f->addWidget(snapBtn);
         f->addStretch();
         toolDrawerPages_->addWidget(w);
     }
@@ -845,47 +937,57 @@ QWidget* MainWindow::createToolDrawer() {
 QWidget* MainWindow::createRuntimePage() {
     auto* page = new QWidget(this);
     auto* lay = new QVBoxLayout(page);
-    lay->setContentsMargins(24, 20, 24, 20);
+    lay->setContentsMargins(28, 24, 28, 20);
     lay->setSpacing(14);
 
     auto* hdr = new QHBoxLayout();
     hdr->addWidget(makeLabel("Runtime & Preflight", "PageTitle", page));
-    hdr->addStretch();
-    auto* reprobe = new QPushButton(icons::make(icons::Kind::Refresh, QColor("#C6CEDB"), 14), "Re-probe", page);
+    hdr->addStretch(1);
+    auto* reprobe = new QPushButton(icons::make(icons::Kind::Refresh, QColor("#9AA2B2"), 13), "Re-probe", page);
+    reprobe->setProperty("class", "Ghost");
     hdr->addWidget(reprobe);
     lay->addLayout(hdr);
 
-    auto* infoCard = makeFrame("Surface", page);
-    auto* form = new QFormLayout(infoCard);
-    form->setContentsMargins(16, 14, 16, 14);
-    form->setSpacing(8);
-    rtStateValue_ = makeLabel("Stopped", nullptr, infoCard);
-    rtBackendValue_ = makeLabel("None", nullptr, infoCard);
-    rtGuestPidValue_ = makeLabel("—", "Mono", infoCard);
-    rtSummaryValue_ = makeLabel("", "Muted", infoCard);
-    rtSummaryValue_->setWordWrap(true);
-    form->addRow("State", rtStateValue_);
-    form->addRow("Backend", rtBackendValue_);
-    form->addRow("Guest PID", rtGuestPidValue_);
-    form->addRow("Preflight Summary", rtSummaryValue_);
-    lay->addWidget(infoCard);
+    // Flat summary row separated by hairline — no heavy card box
+    auto* summaryRow = new QHBoxLayout();
+    summaryRow->setSpacing(24);
+    auto addStat = [&](const QString& label, QLabel*& out, const char* cls) {
+        auto* col = new QVBoxLayout();
+        col->setSpacing(2);
+        col->addWidget(makeLabel(label, "Muted", page));
+        out = makeLabel("—", cls, page);
+        col->addWidget(out);
+        summaryRow->addLayout(col);
+    };
+    addStat("State", rtStateValue_, "SectionTitle");
+    addStat("Backend", rtBackendValue_, "SectionTitle");
+    addStat("Guest PID", rtGuestPidValue_, "Mono");
+    summaryRow->addStretch(1);
+    lay->addLayout(summaryRow);
 
-    lay->addWidget(makeLabel("Preflight Checks", "SectionTitle", page));
+    rtSummaryValue_ = makeLabel("", "Muted", page);
+    rtSummaryValue_->setWordWrap(true);
+    lay->addWidget(rtSummaryValue_);
+    lay->addWidget(makeHairline(page));
+
     rtPreflightTable_ = new QTableWidget(0, 3, page);
     rtPreflightTable_->setHorizontalHeaderLabels({"Check", "Status", "Detail"});
+    rtPreflightTable_->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     rtPreflightTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    rtPreflightTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    rtPreflightTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
+    rtPreflightTable_->setColumnWidth(1, 108);
     rtPreflightTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     rtPreflightTable_->verticalHeader()->setVisible(false);
+    rtPreflightTable_->verticalHeader()->setDefaultSectionSize(42);
     rtPreflightTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     rtPreflightTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    rtPreflightTable_->setAlternatingRowColors(true);
+    rtPreflightTable_->setShowGrid(false);
     lay->addWidget(rtPreflightTable_, 1);
 
-    lay->addWidget(makeLabel("Generated Launch Configuration Preview", "SectionTitle", page));
+    lay->addWidget(makeLabel("Launch Command Preview", "SectionTitle", page));
     rtCommandPreview_ = new QPlainTextEdit(page);
     rtCommandPreview_->setReadOnly(true);
-    rtCommandPreview_->setFixedHeight(110);
+    rtCommandPreview_->setFixedHeight(92);
     lay->addWidget(rtCommandPreview_);
 
     connect(reprobe, &QPushButton::clicked, this, &MainWindow::onRefreshCapabilities);
@@ -895,60 +997,67 @@ QWidget* MainWindow::createRuntimePage() {
 QWidget* MainWindow::createPerformancePage() {
     auto* page = new QWidget(this);
     auto* lay = new QVBoxLayout(page);
-    lay->setContentsMargins(24, 20, 24, 20);
-    lay->setSpacing(14);
+    lay->setContentsMargins(28, 24, 28, 20);
+    lay->setSpacing(18);
 
     auto* hdr = new QHBoxLayout();
     hdr->addWidget(makeLabel("Performance", "PageTitle", page));
-    hdr->addStretch();
-    auto* refreshBtn = new QPushButton(icons::make(icons::Kind::Refresh, QColor("#C6CEDB"), 14), "Refresh Now", page);
+    hdr->addStretch(1);
+    auto* refreshBtn = new QPushButton(icons::make(icons::Kind::Refresh, QColor("#9AA2B2"), 13), "Refresh", page);
+    refreshBtn->setProperty("class", "Ghost");
     hdr->addWidget(refreshBtn);
     lay->addLayout(hdr);
 
     lay->addWidget(makeLabel(
-        "Sampling executes only while this screen is visible (0% polling overhead when idle elsewhere). Host and guest metrics are measured separately.",
+        "Polls only while this screen is visible. Zero idle CPU elsewhere.",
         "Muted", page
     ));
 
     auto* grid = new QGridLayout();
-    grid->setSpacing(12);
+    grid->setHorizontalSpacing(24);
+    grid->setVerticalSpacing(18);
     auto makeMetric = [&](const QString& label, QLabel*& valOut, int r, int c) {
-        auto* card = makeFrame("Surface", page);
-        auto* l = new QVBoxLayout(card);
-        l->setContentsMargins(16, 14, 16, 14);
-        l->addWidget(makeLabel(label, "Muted", card));
-        valOut = makeLabel("—", "MetricValue", card);
+        auto* col = new QWidget(page);
+        col->setStyleSheet("background:transparent;");
+        auto* l = new QVBoxLayout(col);
+        l->setContentsMargins(0, 4, 0, 10);
+        l->setSpacing(4);
+        l->addWidget(makeLabel(label, "Muted", col));
+        valOut = makeLabel("—", "MetricValue", col);
         l->addWidget(valOut);
-        grid->addWidget(card, r, c);
+        l->addWidget(makeHairline(col));
+        grid->addWidget(col, r, c);
     };
 
     makeMetric("Host App RSS", monHostRssLabel_, 0, 0);
-    makeMetric("Host Peak RSS (VmHWM)", monHostPeakLabel_, 0, 1);
+    makeMetric("Peak RSS (VmHWM)", monHostPeakLabel_, 0, 1);
     makeMetric("Host App CPU", monHostCpuLabel_, 0, 2);
-    makeMetric("Guest Process RSS", monGuestRssLabel_, 1, 0);
-    makeMetric("Guest Process CPU", monGuestCpuLabel_, 1, 1);
+    makeMetric("Guest RSS", monGuestRssLabel_, 1, 0);
+    makeMetric("Guest CPU", monGuestCpuLabel_, 1, 1);
 
-    auto* stateCard = makeFrame("Surface", page);
-    auto* stL = new QVBoxLayout(stateCard);
-    stL->setContentsMargins(16, 14, 16, 14);
-    stL->addWidget(makeLabel("Guest Status", "Muted", stateCard));
-    monGuestStateLabel_ = makeLabel("No guest running", "SectionTitle", stateCard);
+    auto* stateCol = new QWidget(page);
+    stateCol->setStyleSheet("background:transparent;");
+    auto* stL = new QVBoxLayout(stateCol);
+    stL->setContentsMargins(0, 4, 0, 10);
+    stL->setSpacing(4);
+    stL->addWidget(makeLabel("Guest Status", "Muted", stateCol));
+    monGuestStateLabel_ = makeLabel("No guest running", "SectionTitle", stateCol);
     stL->addWidget(monGuestStateLabel_);
-    grid->addWidget(stateCard, 1, 2);
+    stL->addStretch(1);
+    stL->addWidget(makeHairline(stateCol));
+    grid->addWidget(stateCol, 1, 2);
     lay->addLayout(grid);
 
-    auto* sysCard = makeFrame("Surface", page);
-    auto* sysLay = new QVBoxLayout(sysCard);
-    sysLay->setContentsMargins(16, 14, 16, 14);
+    auto* sysLay = new QVBoxLayout();
     sysLay->setSpacing(8);
-    sysLay->addWidget(makeLabel("Host System Memory", "SectionTitle", sysCard));
-    monSysRamLabel_ = makeLabel("—", "Muted", sysCard);
-    monSysRamBar_ = new QProgressBar(sysCard);
+    sysLay->addWidget(makeLabel("Host System Memory", "SectionTitle", page));
+    monSysRamLabel_ = makeLabel("—", "Muted", page);
+    monSysRamBar_ = new QProgressBar(page);
     monSysRamBar_->setRange(0, 100);
     sysLay->addWidget(monSysRamLabel_);
     sysLay->addWidget(monSysRamBar_);
-    lay->addWidget(sysCard);
-    lay->addStretch();
+    lay->addLayout(sysLay);
+    lay->addStretch(1);
 
     connect(refreshBtn, &QPushButton::clicked, this, &MainWindow::onRefreshResources);
     return page;
@@ -962,107 +1071,158 @@ QWidget* MainWindow::createSettingsPage() {
 
     auto* inner = new QWidget(scroll);
     auto* lay = new QVBoxLayout(inner);
-    lay->setContentsMargins(24, 20, 24, 20);
-    lay->setSpacing(14);
-    lay->addWidget(makeLabel("Settings", "PageTitle", inner));
+    lay->setContentsMargins(28, 24, 28, 24);
+    lay->setSpacing(6);
 
-    auto* card = makeFrame("Surface", inner);
-    auto* form = new QFormLayout(card);
-    form->setContentsMargins(18, 16, 18, 16);
-    form->setSpacing(10);
+    auto* hdr = new QHBoxLayout();
+    hdr->addWidget(makeLabel("Settings", "PageTitle", inner));
+    hdr->addStretch(1);
+    setFeedbackLabel_ = makeLabel("", "Muted", inner);
+    auto* saveBtn = new QPushButton("Save Changes", inner);
+    saveBtn->setProperty("class", "Primary");
+    saveBtn->setFixedHeight(30);
+    hdr->addWidget(setFeedbackLabel_);
+    hdr->addWidget(saveBtn);
+    lay->addLayout(hdr);
+    lay->addSpacing(8);
 
-    setBackendCombo_ = new QComboBox(card);
-    setBackendCombo_->addItem("Auto (Container if ready, else KVM/WHPX)", static_cast<int>(BackendType::Auto));
+    auto addGroupTitle = [&](const QString& title) {
+        lay->addSpacing(12);
+        auto* l = makeLabel(title, "Muted", inner);
+        l->setStyleSheet("font-size:11px; font-weight:600; color:#6D7586; letter-spacing:0.6px; text-transform:uppercase; background:transparent;");
+        lay->addWidget(l);
+        lay->addSpacing(2);
+    };
+
+    // Runtime group
+    addGroupTitle("Runtime");
+    setBackendCombo_ = new QComboBox(inner);
+    setBackendCombo_->setMinimumWidth(210);
+    setBackendCombo_->addItem("Auto", static_cast<int>(BackendType::Auto));
     setBackendCombo_->addItem("Linux KVM (QEMU)", static_cast<int>(BackendType::LinuxKvm));
-    setBackendCombo_->addItem("Linux Container (LXC / Binder)", static_cast<int>(BackendType::LinuxContainer));
+    setBackendCombo_->addItem("Linux Container (LXC)", static_cast<int>(BackendType::LinuxContainer));
     setBackendCombo_->addItem("Windows WHPX (QEMU)", static_cast<int>(BackendType::WindowsQemu));
+    lay->addWidget(makeSettingRow("Backend", "Auto picks Container when ready, else KVM/WHPX.", setBackendCombo_, inner));
+    lay->addWidget(makeHairline(inner));
 
-    setGraphicsCombo_ = new QComboBox(card);
+    setGraphicsCombo_ = new QComboBox(inner);
+    setGraphicsCombo_->setMinimumWidth(210);
     setGraphicsCombo_->addItem("Auto", static_cast<int>(GraphicsMode::Auto));
     setGraphicsCombo_->addItem("Vulkan", static_cast<int>(GraphicsMode::Vulkan));
     setGraphicsCombo_->addItem("OpenGL", static_cast<int>(GraphicsMode::OpenGL));
     setGraphicsCombo_->addItem("VirGL", static_cast<int>(GraphicsMode::VirGL));
     setGraphicsCombo_->addItem("Software", static_cast<int>(GraphicsMode::Software));
+    lay->addWidget(makeSettingRow("Graphics", "Preferred acceleration mode.", setGraphicsCombo_, inner));
+    lay->addWidget(makeHairline(inner));
 
-    setRamSpin_ = new QSpinBox(card);
+    setHeadlessCheck_ = new ToggleSwitch(inner);
+    lay->addWidget(makeSettingRow("Headless Mode", "Run QEMU with -display none (no host window).", setHeadlessCheck_, inner));
+    lay->addWidget(makeHairline(inner));
+
+    setSoftFallbackCheck_ = new ToggleSwitch(inner);
+    lay->addWidget(makeSettingRow("Allow Software TCG", "Explicit opt-in for slow CPU emulation without KVM/WHPX.", setSoftFallbackCheck_, inner));
+    lay->addWidget(makeHairline(inner));
+
+    // Resources group
+    addGroupTitle("Resources");
+    setRamSpin_ = new QSpinBox(inner);
     setRamSpin_->setRange(512, 65536);
     setRamSpin_->setSingleStep(256);
     setRamSpin_->setSuffix(" MiB");
+    setRamSpin_->setMinimumWidth(140);
+    lay->addWidget(makeSettingRow("Memory Allocation", "RAM assigned to the active Android guest.", setRamSpin_, inner));
+    lay->addWidget(makeHairline(inner));
 
-    setCpuSpin_ = new QSpinBox(card);
+    setCpuSpin_ = new QSpinBox(inner);
     setCpuSpin_->setRange(1, 128);
+    setCpuSpin_->setSuffix(" cores");
+    setCpuSpin_->setMinimumWidth(140);
+    lay->addWidget(makeSettingRow("CPU Cores", "Virtual cores allocated to the guest.", setCpuSpin_, inner));
+    lay->addWidget(makeHairline(inner));
 
-    setStorageSpin_ = new QSpinBox(card);
+    setStorageSpin_ = new QSpinBox(inner);
     setStorageSpin_->setRange(2, 512);
-    setStorageSpin_->setSuffix(" GiB (sparse qcow2)");
+    setStorageSpin_->setSuffix(" GiB");
+    setStorageSpin_->setMinimumWidth(140);
+    lay->addWidget(makeSettingRow("Userdata Storage", "Sparse qcow2 size created on first boot only.", setStorageSpin_, inner));
+    lay->addWidget(makeHairline(inner));
 
-    auto* resRow = new QHBoxLayout();
-    setWidthSpin_ = new QSpinBox(card);
+    auto* resWrap = new QWidget(inner);
+    resWrap->setStyleSheet("background:transparent;");
+    auto* resRow = new QHBoxLayout(resWrap);
+    resRow->setContentsMargins(0, 0, 0, 0);
+    resRow->setSpacing(6);
+    setWidthSpin_ = new QSpinBox(resWrap);
     setWidthSpin_->setRange(320, 7680);
-    setHeightSpin_ = new QSpinBox(card);
+    setHeightSpin_ = new QSpinBox(resWrap);
     setHeightSpin_->setRange(240, 4320);
-    setDpiSpin_ = new QSpinBox(card);
+    setDpiSpin_ = new QSpinBox(resWrap);
     setDpiSpin_->setRange(72, 640);
+    setDpiSpin_->setSuffix(" dpi");
     resRow->addWidget(setWidthSpin_);
-    resRow->addWidget(new QLabel("×", card));
+    resRow->addWidget(makeLabel("×", "Muted", resWrap));
     resRow->addWidget(setHeightSpin_);
-    resRow->addWidget(new QLabel("DPI:", card));
     resRow->addWidget(setDpiSpin_);
+    lay->addWidget(makeSettingRow("Display", "Resolution and pixel density.", resWrap, inner));
+    lay->addWidget(makeHairline(inner));
 
-    setAdbCheck_ = new QCheckBox("Enable ADB TCP forwarding (127.0.0.1:<port> → guest :5555)", card);
-    setAdbPortSpin_ = new QSpinBox(card);
+    // Connectivity & Paths group
+    addGroupTitle("ADB & Images");
+    setAdbCheck_ = new ToggleSwitch(inner);
+    lay->addWidget(makeSettingRow("ADB Forwarding", "Forward 127.0.0.1 port to guest :5555.", setAdbCheck_, inner));
+    lay->addWidget(makeHairline(inner));
+
+    setAdbPortSpin_ = new QSpinBox(inner);
     setAdbPortSpin_->setRange(1024, 65535);
-    setHeadlessCheck_ = new QCheckBox("Headless mode (-display none)", card);
-    setRestartLimitSpin_ = new QSpinBox(card);
-    setRestartLimitSpin_->setRange(0, 5);
-    setSoftFallbackCheck_ = new QCheckBox("Explicitly allow slow TCG software emulation when KVM/WHPX is absent", card);
+    setAdbPortSpin_->setMinimumWidth(120);
+    lay->addWidget(makeSettingRow("ADB Port", "Local loopback port for adb connect.", setAdbPortSpin_, inner));
+    lay->addWidget(makeHairline(inner));
 
-    auto* imgRow = new QHBoxLayout();
-    setImageDirEdit_ = new QLineEdit(card);
-    setImageDirEdit_->setPlaceholderText("Directory with android.qcow2 / android.img / android.iso / rootfs/init");
-    auto* browseImgBtn = new QPushButton("Browse…", card);
+    setRestartLimitSpin_ = new QSpinBox(inner);
+    setRestartLimitSpin_->setRange(0, 5);
+    setRestartLimitSpin_->setMinimumWidth(120);
+    lay->addWidget(makeSettingRow("Crash Restart Limit", "Bounded recovery attempts on unexpected exit.", setRestartLimitSpin_, inner));
+    lay->addWidget(makeHairline(inner));
+
+    auto* imgWrap = new QWidget(inner);
+    imgWrap->setStyleSheet("background:transparent;");
+    auto* imgRow = new QHBoxLayout(imgWrap);
+    imgRow->setContentsMargins(0, 0, 0, 0);
+    setImageDirEdit_ = new QLineEdit(imgWrap);
+    setImageDirEdit_->setMinimumWidth(200);
+    setImageDirEdit_->setPlaceholderText("Folder with android.qcow2 / rootfs");
+    auto* browseImgBtn = new QPushButton("Browse", imgWrap);
     imgRow->addWidget(setImageDirEdit_, 1);
     imgRow->addWidget(browseImgBtn);
+    lay->addWidget(makeSettingRow("Image Directory", "", imgWrap, inner));
+    lay->addWidget(makeHairline(inner));
 
-    auto* diskRow = new QHBoxLayout();
-    setDiskImageEdit_ = new QLineEdit(card);
-    setDiskImageEdit_->setPlaceholderText("Optional explicit path to a .qcow2 / .img / .iso file");
-    auto* browseDiskBtn = new QPushButton("Browse…", card);
+    auto* diskWrap = new QWidget(inner);
+    diskWrap->setStyleSheet("background:transparent;");
+    auto* diskRow = new QHBoxLayout(diskWrap);
+    diskRow->setContentsMargins(0, 0, 0, 0);
+    setDiskImageEdit_ = new QLineEdit(diskWrap);
+    setDiskImageEdit_->setMinimumWidth(200);
+    setDiskImageEdit_->setPlaceholderText("Explicit .qcow2 / .img / .iso");
+    auto* browseDiskBtn = new QPushButton("Browse", diskWrap);
     diskRow->addWidget(setDiskImageEdit_, 1);
     diskRow->addWidget(browseDiskBtn);
+    lay->addWidget(makeSettingRow("Disk Image Path", "", diskWrap, inner));
+    lay->addWidget(makeHairline(inner));
 
-    setDataDirEdit_ = new QLineEdit(card);
-    setQemuEdit_ = new QLineEdit(card);
-    setQemuEdit_->setPlaceholderText("Leave empty to resolve qemu-system-x86_64 via PATH");
+    setDataDirEdit_ = new QLineEdit(inner);
+    setDataDirEdit_->setMinimumWidth(260);
+    lay->addWidget(makeSettingRow("Data Directory", "Isolated persistent storage root.", setDataDirEdit_, inner));
+    lay->addWidget(makeHairline(inner));
 
-    form->addRow("Backend", setBackendCombo_);
-    form->addRow("Graphics Mode", setGraphicsCombo_);
-    form->addRow("RAM Allocation", setRamSpin_);
-    form->addRow("CPU Cores", setCpuSpin_);
-    form->addRow("Userdata Storage", setStorageSpin_);
-    form->addRow("Display", resRow);
-    form->addRow("ADB", setAdbCheck_);
-    form->addRow("ADB Port", setAdbPortSpin_);
-    form->addRow("Headless", setHeadlessCheck_);
-    form->addRow("Max Crash Restarts", setRestartLimitSpin_);
-    form->addRow("Image Directory", imgRow);
-    form->addRow("Explicit Disk Image", diskRow);
-    form->addRow("Device Data Dir", setDataDirEdit_);
-    form->addRow("QEMU Executable", setQemuEdit_);
-    form->addRow("", setSoftFallbackCheck_);
-    lay->addWidget(card);
+    setQemuEdit_ = new QLineEdit(inner);
+    setQemuEdit_->setMinimumWidth(260);
+    setQemuEdit_->setPlaceholderText("Auto (PATH)");
+    lay->addWidget(makeSettingRow("QEMU Binary", "Optional override for qemu-system-x86_64.", setQemuEdit_, inner));
+    lay->addSpacing(12);
 
-    auto* saveRow = new QHBoxLayout();
-    auto* saveBtn = new QPushButton("Save Settings", inner);
-    saveBtn->setProperty("class", "Primary");
-    setFeedbackLabel_ = makeLabel("", "Muted", inner);
-    saveRow->addWidget(saveBtn);
-    saveRow->addWidget(setFeedbackLabel_, 1);
-    lay->addLayout(saveRow);
-    lay->addWidget(makeLabel(QString("Global config: %1  ·  Devices: %2")
-        .arg(QString::fromStdString(paths_.configFile))
-        .arg(QString::fromStdString(devicesFilePath_)), "Muted", inner));
-    lay->addStretch();
+    lay->addWidget(makeLabel(QString("Config: %1").arg(QString::fromStdString(paths_.configFile)), "Mono", inner));
+    lay->addStretch(1);
 
     scroll->setWidget(inner);
     auto* outer = new QVBoxLayout(page);
@@ -1078,15 +1238,18 @@ QWidget* MainWindow::createSettingsPage() {
 QWidget* MainWindow::createDiagnosticsPage() {
     auto* page = new QWidget(this);
     auto* lay = new QVBoxLayout(page);
-    lay->setContentsMargins(24, 20, 24, 20);
+    lay->setContentsMargins(28, 24, 28, 20);
     lay->setSpacing(12);
 
     auto* hdr = new QHBoxLayout();
-    hdr->addWidget(makeLabel("Diagnostics & Logs", "PageTitle", page));
-    hdr->addStretch();
-    auto* reprobeBtn = new QPushButton(icons::make(icons::Kind::Refresh, QColor("#C6CEDB"), 14), "Re-probe", page);
-    auto* exportBtn = new QPushButton(icons::make(icons::Kind::Export, QColor("#C6CEDB"), 14), "Export Report…", page);
-    auto* clearBtn = new QPushButton("Clear Logs", page);
+    hdr->addWidget(makeLabel("Diagnostics", "PageTitle", page));
+    hdr->addStretch(1);
+    auto* reprobeBtn = new QPushButton(icons::make(icons::Kind::Refresh, QColor("#9AA2B2"), 13), "Re-probe", page);
+    reprobeBtn->setProperty("class", "Ghost");
+    auto* exportBtn = new QPushButton(icons::make(icons::Kind::Export, QColor("#9AA2B2"), 13), "Export", page);
+    exportBtn->setProperty("class", "Ghost");
+    auto* clearBtn = new QPushButton("Clear", page);
+    clearBtn->setProperty("class", "Ghost");
     hdr->addWidget(reprobeBtn);
     hdr->addWidget(exportBtn);
     hdr->addWidget(clearBtn);
@@ -1094,23 +1257,26 @@ QWidget* MainWindow::createDiagnosticsPage() {
 
     diagTable_ = new QTableWidget(0, 3, page);
     diagTable_->setHorizontalHeaderLabels({"Capability", "Status", "Details"});
+    diagTable_->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     diagTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    diagTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    diagTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
+    diagTable_->setColumnWidth(1, 108);
     diagTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     diagTable_->verticalHeader()->setVisible(false);
+    diagTable_->verticalHeader()->setDefaultSectionSize(40);
     diagTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     diagTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    diagTable_->setAlternatingRowColors(true);
+    diagTable_->setShowGrid(false);
     lay->addWidget(diagTable_, 1);
 
     auto* logHdr = new QHBoxLayout();
-    logHdr->addWidget(makeLabel("Runtime Logs", "SectionTitle", page));
-    logHdr->addStretch();
+    logHdr->addWidget(makeLabel("Logs", "SectionTitle", page));
+    logHdr->addStretch(1);
     diagLevelFilter_ = new QComboBox(page);
-    diagLevelFilter_->addItems({"All Levels", "Info+", "Warn+", "Errors Only"});
+    diagLevelFilter_->addItems({"All Levels", "Info+", "Warn+", "Errors"});
     diagTextFilter_ = new QLineEdit(page);
-    diagTextFilter_->setPlaceholderText("Filter log text…");
-    diagTextFilter_->setFixedWidth(220);
+    diagTextFilter_->setPlaceholderText("Filter…");
+    diagTextFilter_->setFixedWidth(180);
     logHdr->addWidget(diagLevelFilter_);
     logHdr->addWidget(diagTextFilter_);
     lay->addLayout(logHdr);
@@ -1154,80 +1320,66 @@ void MainWindow::rebuildDeviceTable() {
         ++count;
 
         const bool isActive = (d.id == activeDeviceId_);
+        const bool isRunning = (isActive && rtStatus.state == RuntimeState::Running);
+        const bool isError = (isActive && rtStatus.state == RuntimeState::Error);
         const bool isTablet = d.runtime.width > d.runtime.height;
         const BackendType resolved = runtimeManager_.resolveBackend(d.runtime.backend);
 
-        auto* card = makeFrame(isActive ? "DeviceCardActive" : "DeviceCard", devListContainer_);
-        auto* cLay = new QHBoxLayout(card);
-        cLay->setContentsMargins(14, 12, 14, 12);
-        cLay->setSpacing(12);
+        auto* row = new DeviceRowFrame(isActive, devListContainer_);
+        auto* rLay = new QHBoxLayout(row);
+        rLay->setContentsMargins(12, 10, 14, 10);
+        rLay->setSpacing(14);
 
-        auto* iconLbl = new QLabel(card);
-        iconLbl->setPixmap(icons::make(
-            isTablet ? icons::Kind::Tablet : icons::Kind::Phone,
-            isActive ? QColor("#60A5FA") : QColor("#9AA4B5"),
-            28
-        ).pixmap(28, 28));
-        iconLbl->setStyleSheet("background: transparent;");
-        cLay->addWidget(iconLbl, 0, Qt::AlignVCenter);
+        auto* thumb = new DeviceThumbnail(isTablet, isActive, isRunning, row);
+        rLay->addWidget(thumb, 0, Qt::AlignVCenter);
 
         auto* infoCol = new QVBoxLayout();
         infoCol->setSpacing(3);
         auto* titleRow = new QHBoxLayout();
         titleRow->setSpacing(8);
-        titleRow->addWidget(makeLabel(nameQ, "DeviceName", card));
+        titleRow->addWidget(makeLabel(nameQ, "DeviceName", row));
 
-        QString stText = "STOPPED";
-        const char* pillCls = "PillNeutral";
-        if (isActive && rtStatus.state == RuntimeState::Running) {
-            stText = "RUNNING";
-            pillCls = "PillOk";
-        } else if (isActive && rtStatus.state == RuntimeState::Error) {
-            stText = "ERROR";
-            pillCls = "PillErr";
+        QColor dotClr = isRunning ? QColor("#22C55E") : (isError ? QColor("#EF4444") : QColor("#565E6E"));
+        auto* dot = new StatusDot(dotClr, isRunning, row);
+        titleRow->addWidget(dot, 0, Qt::AlignVCenter);
+
+        if (isRunning) {
+            titleRow->addWidget(makeLabel("Running", "PillOk", row));
+        } else if (isError) {
+            titleRow->addWidget(makeLabel("Error", "PillErr", row));
         }
-        auto* stPill = makeLabel(stText, pillCls, card);
-        stPill->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-        titleRow->addWidget(stPill);
         titleRow->addStretch(1);
         infoCol->addLayout(titleRow);
 
-        infoCol->addWidget(makeLabel(
-            QString("%1  ·  %2").arg(tplQ, QString::fromStdString(d.androidVersion)),
-            "Muted", card
-        ));
-        auto* metaLbl = infoCol->itemAt(1)->widget();
-        if (auto* ml = qobject_cast<QLabel*>(metaLbl)) {
-            ml->setWordWrap(true);
-        }
-        auto* specLbl = makeLabel(
-            QString("%1×%2 · %3 dpi · %4C · %5 MiB · %6G · %7")
-                .arg(d.runtime.width).arg(d.runtime.height).arg(d.runtime.dpi)
+        auto* meta = makeLabel(QString("%1  ·  %2").arg(tplQ, QString::fromStdString(d.androidVersion)), "DeviceMeta", row);
+        meta->setWordWrap(true);
+        infoCol->addWidget(meta);
+
+        auto* spec = makeLabel(
+            QString("%1×%2 · %3C · %4M · %5G · %6")
+                .arg(d.runtime.width).arg(d.runtime.height)
                 .arg(d.runtime.cpuCores).arg(d.runtime.ramMiB).arg(d.runtime.storageGiB)
                 .arg(backendShortLabel(resolved)),
-            "Muted", card
+            "DeviceSpec", row
         );
-        specLbl->setWordWrap(true);
-        infoCol->addWidget(specLbl);
-        cLay->addLayout(infoCol, 1);
+        spec->setWordWrap(true);
+        infoCol->addWidget(spec);
+        rLay->addLayout(infoCol, 1);
 
-        auto* rightCol = new QVBoxLayout();
-        rightCol->setSpacing(6);
-        rightCol->setContentsMargins(4, 0, 0, 0);
-        auto* selBtn = new QPushButton(isActive ? "Active" : "Select", card);
-        selBtn->setEnabled(!isActive);
-        selBtn->setFixedWidth(74);
-        auto* openBtn = new QPushButton(icons::make(icons::Kind::Play, QColor("#FFFFFF"), 12), "Open", card);
+        auto* openBtn = new QPushButton(
+            icons::make(icons::Kind::Play, isActive ? QColor("#0D0F13") : QColor("#C6CEDB"), 11),
+            "Open", row
+        );
         openBtn->setProperty("class", isActive ? "Primary" : "");
-        openBtn->setFixedWidth(74);
-        rightCol->addWidget(selBtn, 0, Qt::AlignRight);
-        rightCol->addWidget(openBtn, 0, Qt::AlignRight);
-        cLay->addLayout(rightCol, 0);
+        openBtn->setFixedSize(74, 30);
+        rLay->addWidget(openBtn, 0, Qt::AlignVCenter);
 
         const std::string devId = d.id;
-        connect(selBtn, &QPushButton::clicked, this, [this, devId]() {
-            selectDeviceById(devId);
-            rebuildDeviceTable();
+        connect(row, &DeviceRowFrame::clicked, this, [this, devId]() {
+            if (devId != activeDeviceId_) {
+                selectDeviceById(devId);
+                rebuildDeviceTable();
+            }
         });
         connect(openBtn, &QPushButton::clicked, this, [this, devId]() {
             selectDeviceById(devId);
@@ -1235,11 +1387,13 @@ void MainWindow::rebuildDeviceTable() {
             navList_->setCurrentRow(kPageEmulator);
         });
 
-        devListLayout_->addWidget(card);
+        devListLayout_->addWidget(row);
     }
 
     if (count == 0) {
-        devListLayout_->addWidget(makeLabel("No virtual devices match your filter.", "Muted", devListContainer_));
+        auto* empty = makeLabel("No devices match your search.", "Muted", devListContainer_);
+        empty->setContentsMargins(12, 24, 12, 24);
+        devListLayout_->addWidget(empty);
     }
     devListLayout_->addStretch(1);
 
@@ -1249,10 +1403,9 @@ void MainWindow::rebuildDeviceTable() {
     devLaunchBtn_->setEnabled(hasSel);
     if (const auto* dev = activeDevice()) {
         topDevicePill_->setText(QString::fromStdString(dev->name));
-        devSummaryLabel_->setText(QString("Active: %1  ·  %2×%3 @ %4 dpi  ·  %5C / %6 MiB / %7 GiB")
-            .arg(QString::fromStdString(dev->name))
-            .arg(dev->runtime.width).arg(dev->runtime.height).arg(dev->runtime.dpi)
-            .arg(dev->runtime.cpuCores).arg(dev->runtime.ramMiB).arg(dev->runtime.storageGiB));
+        devSummaryLabel_->setText(QString("%1 device(s) · Selected: %2")
+            .arg(devices_.size())
+            .arg(QString::fromStdString(dev->name)));
     }
 }
 
@@ -1261,10 +1414,6 @@ void MainWindow::selectDeviceById(const std::string& id) {
     if (auto* dev = activeDevice()) {
         config_ = dev->runtime;
         topDevicePill_->setText(QString::fromStdString(dev->name));
-        devSummaryLabel_->setText(QString("%1  ·  %2×%3 @ %4 dpi  ·  %5 cores / %6 MiB / %7 GiB")
-            .arg(QString::fromStdString(dev->name))
-            .arg(dev->runtime.width).arg(dev->runtime.height).arg(dev->runtime.dpi)
-            .arg(dev->runtime.cpuCores).arg(dev->runtime.ramMiB).arg(dev->runtime.storageGiB));
     }
     applyActiveConfigToUi();
     updateBezelPreview();
@@ -1300,20 +1449,21 @@ void MainWindow::updateBezelPreview() {
     const auto* dev = activeDevice();
     const double baseW = static_cast<double>(config_.width > 0 ? config_.width : 1080);
     const double baseH = static_cast<double>(config_.height > 0 ? config_.height : 2400);
-    double w = landscape_ ? std::max(baseW, baseH) : std::min(baseW, baseH);
-    double h = landscape_ ? std::min(baseW, baseH) : std::max(baseW, baseH);
+    const double w = landscape_ ? std::max(baseW, baseH) : std::min(baseW, baseH);
+    const double h = landscape_ ? std::min(baseW, baseH) : std::max(baseW, baseH);
     const double aspect = w / h;
 
-    int boxH = landscape_ ? 340 : 470;
+    int boxH = landscape_ ? 310 : 480;
     int boxW = static_cast<int>(boxH * aspect);
     if (boxW > 540) {
         boxW = 540;
         boxH = static_cast<int>(boxW / aspect);
     }
-    if (boxW < 230) {
-        boxW = 230;
+    if (boxW < 236) {
+        boxW = 236;
     }
-    phoneBezel_->setFixedSize(boxW + 20, boxH + 34);
+    phoneBezel_->setLandscape(landscape_);
+    phoneBezel_->setFixedSize(boxW + 24, boxH + 42);
     emuScreenTitle_->setText(dev ? QString::fromStdString(dev->name) : "No Device");
 }
 
@@ -1322,21 +1472,22 @@ void MainWindow::updateCapabilityViews() {
     setPill(topBackendPill_, backendShortLabel(resolved),
             resolved == BackendType::LinuxKvm || caps_.containerReady || caps_.vmReady ? "PillInfo" : "PillWarn");
 
-    sidebarHostSummary_->setText(QString("%1C · %2 MiB free\nKVM: %3 · Binder: %4")
+    sidebarHostSummary_->setText(QString("%1C · %2M free\nKVM %3 · Binder %4")
         .arg(caps_.logicalCores)
         .arg(caps_.availableRamMiB)
-        .arg(caps_.hasKvm ? "OK" : "No")
-        .arg((caps_.hasBinderDevices || caps_.hasBinderFsMounted) ? "OK"
-             : (caps_.hasBinderFsSupport ? "Unmounted" : "No")));
+        .arg(caps_.hasKvm ? "on" : "off")
+        .arg((caps_.hasBinderDevices || caps_.hasBinderFsMounted) ? "on"
+             : (caps_.hasBinderFsSupport ? "unmounted" : "off")));
 
-    // Diagnostics table with real status pills
     diagTable_->setRowCount(static_cast<int>(caps_.checks.size()));
     for (int i = 0; i < static_cast<int>(caps_.checks.size()); ++i) {
         const auto& item = caps_.checks[static_cast<std::size_t>(i)];
         diagTable_->setItem(i, 0, new QTableWidgetItem(QString::fromStdString(item.name)));
         auto* pill = makeLabel(toString(item.status), pillClassForStatus(item.status), diagTable_);
         pill->setAlignment(Qt::AlignCenter);
+        pill->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
         auto* wrap = new QWidget(diagTable_);
+        wrap->setStyleSheet("background:transparent;");
         auto* wl = new QHBoxLayout(wrap);
         wl->setContentsMargins(6, 2, 6, 2);
         wl->addWidget(pill, 0, Qt::AlignLeft | Qt::AlignVCenter);
@@ -1344,7 +1495,6 @@ void MainWindow::updateCapabilityViews() {
         diagTable_->setItem(i, 2, new QTableWidgetItem(QString::fromStdString(item.detail)));
     }
 
-    // Active backend preflight table
     const PreflightReport pf = runtimeManager_.runPreflight(config_);
     rtSummaryValue_->setText(QString::fromStdString(pf.summary));
     rtPreflightTable_->setRowCount(static_cast<int>(pf.checks.size()));
@@ -1353,7 +1503,9 @@ void MainWindow::updateCapabilityViews() {
         rtPreflightTable_->setItem(i, 0, new QTableWidgetItem(QString::fromStdString(item.name)));
         auto* pill = makeLabel(toString(item.status), pillClassForStatus(item.status), rtPreflightTable_);
         pill->setAlignment(Qt::AlignCenter);
+        pill->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
         auto* wrap = new QWidget(rtPreflightTable_);
+        wrap->setStyleSheet("background:transparent;");
         auto* wl = new QHBoxLayout(wrap);
         wl->setContentsMargins(6, 2, 6, 2);
         wl->addWidget(pill, 0, Qt::AlignLeft | Qt::AlignVCenter);
@@ -1373,7 +1525,6 @@ void MainWindow::updateCommandPreview() {
         ));
         return;
     }
-
     QemuVmBackend preview(resolved == BackendType::WindowsQemu ? QemuPlatformMode::WindowsWhpx : QemuPlatformMode::LinuxKvm);
     std::string disk = QemuVmBackend::resolveDiskImage(config_);
     if (disk.empty()) {
@@ -1404,11 +1555,11 @@ void MainWindow::updateSnapshotInfo() {
     std::error_code ec;
     if (std::filesystem::exists(ud, ec)) {
         const auto sz = std::filesystem::file_size(ud, ec);
-        snapshotStatusLabel_->setText(QString("Persistent userdata.qcow2 exists (%1 MiB on disk):\n%2")
+        snapshotStatusLabel_->setText(QString("Existing userdata.qcow2 (%1 MiB):\n%2")
             .arg(QString::number(static_cast<double>(sz) / (1024.0 * 1024.0), 'f', 1))
             .arg(QString::fromStdString(ud)));
     } else {
-        snapshotStatusLabel_->setText(QString("No userdata.qcow2 yet. Will allocate sparse %1 GiB on first VM start:\n%2")
+        snapshotStatusLabel_->setText(QString("Sparse %1 GiB userdata.qcow2 will be created on first start:\n%2")
             .arg(config_.storageGiB)
             .arg(QString::fromStdString(ud)));
     }
@@ -1416,20 +1567,18 @@ void MainWindow::updateSnapshotInfo() {
 
 void MainWindow::updateRuntimeStatusView(const RuntimeStatus& status) {
     const QString stateStr = QString::fromLatin1(toString(status.state));
-    sidebarStateLabel_->setText("Runtime: " + stateStr);
+    sidebarStateLabel_->setText(stateStr);
     rtStateValue_->setText(stateStr);
     rtBackendValue_->setText(QString::fromStdString(status.backendName));
     rtGuestPidValue_->setText(status.guestPid > 0 ? QString::number(status.guestPid) : "—");
 
+    topStateDot_->setStateColor(dotColorForState(status.state), status.state == RuntimeState::Running);
+    topStatePill_->setText(stateStr);
+
     const char* pill = "PillNeutral";
-    if (status.state == RuntimeState::Running) {
-        pill = "PillOk";
-    } else if (status.state == RuntimeState::Error) {
-        pill = "PillErr";
-    } else if (status.state == RuntimeState::Starting || status.state == RuntimeState::Stopping) {
-        pill = "PillWarn";
-    }
-    setPill(topStatePill_, stateStr.toUpper(), pill);
+    if (status.state == RuntimeState::Running) pill = "PillOk";
+    else if (status.state == RuntimeState::Error) pill = "PillErr";
+    else if (status.state == RuntimeState::Starting || status.state == RuntimeState::Stopping) pill = "PillWarn";
     setPill(emuScreenBadge_, stateStr.toUpper(), pill);
 
     emuScreenDetail_->setText(QString::fromStdString(status.statusMessage));
@@ -1461,8 +1610,7 @@ void MainWindow::appendLogEntry(const LogEntry& entry) {
         return;
     }
     const int minIdx = diagLevelFilter_ ? diagLevelFilter_->currentIndex() : 0;
-    const auto lv = static_cast<int>(entry.level);
-    if (minIdx > 0 && lv < minIdx) {
+    if (minIdx > 0 && static_cast<int>(entry.level) < minIdx) {
         return;
     }
     const QString line = QString("%1 [%2] [%3] %4")
@@ -1526,22 +1674,18 @@ void MainWindow::onRefreshCapabilities() {
 void MainWindow::onRefreshResources() {
     const std::int64_t gPid = runtimeManager_.guestPid();
     const ResourceSnapshot snap = monitor_.sample(gPid);
-    topRamLabel_->setText("Host " + formatMiB(snap.hostProcessRssKiB));
     monHostRssLabel_->setText(formatMiB(snap.hostProcessRssKiB));
     monHostPeakLabel_->setText(formatMiB(snap.hostProcessPeakRssKiB));
     monHostCpuLabel_->setText(QString::number(snap.hostProcessCpuPercent, 'f', 2) + "%");
     monGuestRssLabel_->setText(snap.guestRunning ? formatMiB(snap.guestRssKiB) : "0.0 MiB");
     monGuestCpuLabel_->setText(snap.guestRunning ? QString::number(snap.guestCpuPercent, 'f', 2) + "%" : "—");
-    monGuestStateLabel_->setText(snap.guestRunning
-        ? QString("PID %1 active").arg(gPid)
-        : "No guest running");
+    monGuestStateLabel_->setText(snap.guestRunning ? QString("PID %1 active").arg(gPid) : "No guest running");
 
     if (snap.systemTotalRamKiB > 0) {
         const std::uint64_t usedKiB = snap.systemTotalRamKiB > snap.systemAvailableRamKiB
             ? (snap.systemTotalRamKiB - snap.systemAvailableRamKiB) : 0;
-        const int pct = static_cast<int>((usedKiB * 100) / snap.systemTotalRamKiB);
-        monSysRamBar_->setValue(pct);
-        monSysRamLabel_->setText(QString("%1 used / %2 total (%3 available)")
+        monSysRamBar_->setValue(static_cast<int>((usedKiB * 100) / snap.systemTotalRamKiB));
+        monSysRamLabel_->setText(QString("%1 used of %2 (%3 free)")
             .arg(formatMiB(usedKiB))
             .arg(formatMiB(snap.systemTotalRamKiB))
             .arg(formatMiB(snap.systemAvailableRamKiB)));
@@ -1577,7 +1721,6 @@ void MainWindow::onSaveSettings() {
     auto saved = ConfigStore::save(paths_.configFile, next);
     if (!saved) {
         setFeedbackLabel_->setText("Save failed: " + QString::fromStdString(saved.error().message));
-        A2D_LOG_ERROR("config", saved.error().message);
         return;
     }
 
@@ -1586,7 +1729,7 @@ void MainWindow::onSaveSettings() {
         dev->runtime = config_;
         saveDevices();
     }
-    setFeedbackLabel_->setText("Saved.");
+    setFeedbackLabel_->setText("Saved");
     A2D_LOG_INFO("config", "Settings saved");
     rebuildDeviceTable();
     updateBezelPreview();
@@ -1597,18 +1740,14 @@ void MainWindow::onSaveSettings() {
 
 void MainWindow::onBrowseImageDir() {
     const QString dir = QFileDialog::getExistingDirectory(this, "Select Android Image Directory", setImageDirEdit_->text());
-    if (!dir.isEmpty()) {
-        setImageDirEdit_->setText(dir);
-    }
+    if (!dir.isEmpty()) setImageDirEdit_->setText(dir);
 }
 
 void MainWindow::onBrowseDiskImage() {
     const QString file = QFileDialog::getOpenFileName(
         this, "Select Disk Image", setDiskImageEdit_->text(), "Disk Images (*.qcow2 *.img *.raw *.iso);;All Files (*)"
     );
-    if (!file.isEmpty()) {
-        setDiskImageEdit_->setText(file);
-    }
+    if (!file.isEmpty()) setDiskImageEdit_->setText(file);
 }
 
 void MainWindow::onClearLogs() {
@@ -1617,18 +1756,12 @@ void MainWindow::onClearLogs() {
 }
 
 void MainWindow::onExportDiagnostics() {
-    const QString target = QFileDialog::getSaveFileName(this, "Export Diagnostics Report", "a2droid-diagnostics.txt", "Text Files (*.txt)");
-    if (target.isEmpty()) {
-        return;
-    }
+    const QString target = QFileDialog::getSaveFileName(this, "Export Diagnostics", "a2droid-diagnostics.txt", "Text Files (*.txt)");
+    if (target.isEmpty()) return;
     std::ofstream out(target.toStdString(), std::ios::out | std::ios::trunc);
-    if (!out.is_open()) {
-        A2D_LOG_ERROR("diagnostics", "Failed writing report: " + target.toStdString());
-        return;
-    }
+    if (!out.is_open()) return;
     out << CapabilityDetector::formatReport(caps_) << "\nPreflight:\n"
         << runtimeManager_.runPreflight(config_).summary << "\n";
-    A2D_LOG_INFO("diagnostics", "Exported report to " + target.toStdString());
 }
 
 void MainWindow::onDeviceFilterChanged(const QString&) {
@@ -1637,17 +1770,13 @@ void MainWindow::onDeviceFilterChanged(const QString&) {
 
 void MainWindow::onToggleNewDevicePanel() {
     newDevPanel_->setVisible(!newDevPanel_->isVisible());
-    if (newDevPanel_->isVisible()) {
-        newDevNameEdit_->setFocus();
-    }
+    if (newDevPanel_->isVisible()) newDevNameEdit_->setFocus();
 }
 
 void MainWindow::onCreateDeviceFromTemplate() {
     const auto templates = DeviceStore::builtinTemplates();
     const int idx = newDevTemplateCombo_->currentIndex();
-    if (idx < 0 || static_cast<std::size_t>(idx) >= templates.size()) {
-        return;
-    }
+    if (idx < 0 || static_cast<std::size_t>(idx) >= templates.size()) return;
     QString name = newDevNameEdit_->text().trimmed();
     if (name.isEmpty()) {
         name = QString::fromStdString(templates[static_cast<std::size_t>(idx)].name) + " " + QString::number(devices_.size() + 1);
@@ -1671,9 +1800,7 @@ void MainWindow::onCreateDeviceFromTemplate() {
 
 void MainWindow::onCloneSelectedDevice() {
     const auto* src = activeDevice();
-    if (src == nullptr) {
-        return;
-    }
+    if (src == nullptr) return;
     DeviceProfile copy = *src;
     copy.name = src->name + " Copy";
     copy.id = DeviceStore::makeUniqueId(copy.name);
@@ -1682,13 +1809,10 @@ void MainWindow::onCloneSelectedDevice() {
     saveDevices();
     selectDeviceById(copy.id);
     rebuildDeviceTable();
-    A2D_LOG_INFO("devices", "Cloned device profile: " + copy.name + " (isolated data dir, original untouched)");
 }
 
 void MainWindow::onDeleteSelectedDevice() {
-    if (devices_.size() <= 1) {
-        return;
-    }
+    if (devices_.size() <= 1) return;
     const std::string removeId = activeDeviceId_;
     devices_.erase(std::remove_if(devices_.begin(), devices_.end(), [&](const DeviceProfile& d) {
         return d.id == removeId;
@@ -1697,7 +1821,6 @@ void MainWindow::onDeleteSelectedDevice() {
     activeDeviceId_ = devices_.front().id;
     selectDeviceById(activeDeviceId_);
     rebuildDeviceTable();
-    A2D_LOG_INFO("devices", "Removed device profile (data directory preserved on disk)");
 }
 
 void MainWindow::onToolRailClicked(int id) {
@@ -1706,9 +1829,9 @@ void MainWindow::onToolRailClicked(int id) {
         "Battery & Power",
         "Network & Cellular",
         "Camera & Media",
-        "Sensors & Identifiers",
-        "Apps & APK Installer",
-        "File Transfer & Clipboard",
+        "Sensors & IDs",
+        "Apps & APK",
+        "Files & Clipboard",
         "Storage & Snapshots"
     };
     const bool alreadyOpen = toolDrawer_->isVisible() && toolDrawerPages_->currentIndex() == id;
@@ -1722,9 +1845,7 @@ void MainWindow::onToolRailClicked(int id) {
     toolDrawerPages_->setCurrentIndex(id);
     toolDrawerTitle_->setText(kTitles[id]);
     toolDrawer_->setVisible(true);
-    if (id == 7) {
-        updateSnapshotInfo();
-    }
+    if (id == 7) updateSnapshotInfo();
 }
 
 void MainWindow::onRotateOrientation() {
@@ -1750,9 +1871,7 @@ void MainWindow::onGpsPresetChanged(int idx) {
 
 void MainWindow::onBrowseApk() {
     const QString file = QFileDialog::getOpenFileName(this, "Select APK File", {}, "Android Package (*.apk)");
-    if (!file.isEmpty()) {
-        apkPathEdit_->setText(file);
-    }
+    if (!file.isEmpty()) apkPathEdit_->setText(file);
 }
 
 void MainWindow::onLogFilterChanged() {

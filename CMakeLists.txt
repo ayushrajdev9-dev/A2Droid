@@ -81,6 +81,7 @@ if(A2DROID_BUILD_UI)
     qt_add_executable(a2droid
         ui/main.cpp
         ui/Icons.hpp
+        ui/Widgets.hpp
         ui/MainWindow.cpp
         ui/MainWindow.hpp
         ui/Theme.hpp

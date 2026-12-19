@@ -14,7 +14,6 @@
 #include <vector>
 
 class QButtonGroup;
-class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QFrame;
@@ -34,12 +33,18 @@ class QVBoxLayout;
 
 namespace a2d::ui {
 
+class DeviceChassis;
+class StatusDot;
+class ToggleSwitch;
+
 class MainWindow final : public QMainWindow {
     Q_OBJECT
 
 public:
     explicit MainWindow(const AppPaths& paths, QWidget* parent = nullptr);
     ~MainWindow() override;
+
+    void captureAllViews(const QString& outputDir);
 
 protected:
     void hideEvent(QHideEvent* event) override;
@@ -116,8 +121,8 @@ private:
     // Top bar
     QLabel* topDevicePill_ = nullptr;
     QLabel* topBackendPill_ = nullptr;
+    StatusDot* topStateDot_ = nullptr;
     QLabel* topStatePill_ = nullptr;
-    QLabel* topRamLabel_ = nullptr;
     QPushButton* topStartBtn_ = nullptr;
     QPushButton* topStopBtn_ = nullptr;
     QPushButton* topRestartBtn_ = nullptr;
@@ -144,7 +149,7 @@ private:
     QPushButton* devLaunchBtn_ = nullptr;
 
     // Emulator Studio
-    QFrame* phoneBezel_ = nullptr;
+    DeviceChassis* phoneBezel_ = nullptr;
     QFrame* phoneScreen_ = nullptr;
     QLabel* emuScreenTitle_ = nullptr;
     QLabel* emuScreenDetail_ = nullptr;
@@ -192,11 +197,11 @@ private:
     QSpinBox* setWidthSpin_ = nullptr;
     QSpinBox* setHeightSpin_ = nullptr;
     QSpinBox* setDpiSpin_ = nullptr;
-    QCheckBox* setAdbCheck_ = nullptr;
+    ToggleSwitch* setAdbCheck_ = nullptr;
     QSpinBox* setAdbPortSpin_ = nullptr;
-    QCheckBox* setHeadlessCheck_ = nullptr;
+    ToggleSwitch* setHeadlessCheck_ = nullptr;
     QSpinBox* setRestartLimitSpin_ = nullptr;
-    QCheckBox* setSoftFallbackCheck_ = nullptr;
+    ToggleSwitch* setSoftFallbackCheck_ = nullptr;
     QLineEdit* setImageDirEdit_ = nullptr;
     QLineEdit* setDiskImageEdit_ = nullptr;
     QLineEdit* setDataDirEdit_ = nullptr;
