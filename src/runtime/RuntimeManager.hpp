@@ -4,11 +4,11 @@
 #include "core/Types.hpp"
 #include "runtime/IRuntimeBackend.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <vector>
 
 namespace a2d {
 
@@ -17,6 +17,7 @@ struct RuntimeStatus {
     BackendType activeBackend = BackendType::Auto;
     std::string backendName;
     std::string statusMessage;
+    std::int64_t guestPid = 0;
 };
 
 class RuntimeManager {
@@ -30,7 +31,7 @@ public:
     RuntimeManager& operator=(const RuntimeManager&) = delete;
 
     void setCapabilities(HostCapabilities caps);
-    [[nodiscard]] const HostCapabilities& capabilities() const noexcept;
+    [[nodiscard]] HostCapabilities capabilities() const;
 
     [[nodiscard]] BackendType resolveBackend(BackendType requested) const noexcept;
     [[nodiscard]] PreflightReport runPreflight(const RuntimeConfig& config) const;
@@ -40,19 +41,23 @@ public:
     Result<void> restart(const RuntimeConfig& config);
 
     [[nodiscard]] RuntimeStatus status() const;
+    [[nodiscard]] std::int64_t guestPid() const noexcept;
 
     void setStateListener(StateListener listener);
 
 private:
     IRuntimeBackend* backendFor(BackendType type) const noexcept;
-    void setStatus(RuntimeState state, BackendType backend, std::string backendName, std::string message);
+    void wireCrashCallback(IRuntimeBackend* backend);
+    void setStatus(RuntimeState state, BackendType backend, std::string backendName,
+                   std::string message, std::int64_t guestPid = 0);
 
+    mutable std::mutex mutex_;
     HostCapabilities caps_;
     std::unique_ptr<IRuntimeBackend> linuxBackend_;
+    std::unique_ptr<IRuntimeBackend> linuxKvmBackend_;
     std::unique_ptr<IRuntimeBackend> windowsBackend_;
     IRuntimeBackend* active_ = nullptr;
 
-    mutable std::mutex mutex_;
     RuntimeStatus status_;
     StateListener listener_;
 };

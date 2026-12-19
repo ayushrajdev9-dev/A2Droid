@@ -3,6 +3,8 @@
 #include "core/Result.hpp"
 #include "core/Types.hpp"
 
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -16,6 +18,8 @@ struct PreflightReport {
 
 class IRuntimeBackend {
 public:
+    using UnexpectedExitCallback = std::function<void(int exitCode, const std::string& detail)>;
+
     virtual ~IRuntimeBackend() = default;
 
     [[nodiscard]] virtual BackendType type() const noexcept = 0;
@@ -26,6 +30,8 @@ public:
     virtual Result<void> stop() = 0;
     virtual Result<void> restart(const HostCapabilities& caps, const RuntimeConfig& config) = 0;
     [[nodiscard]] virtual RuntimeState state() const noexcept = 0;
+    [[nodiscard]] virtual std::int64_t guestPid() const noexcept { return 0; }
+    virtual void setUnexpectedExitCallback(UnexpectedExitCallback /*cb*/) {}
 };
 
 } // namespace a2d

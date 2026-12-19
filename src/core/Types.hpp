@@ -17,6 +17,7 @@ enum class RuntimeState {
 enum class BackendType {
     Auto,
     LinuxContainer,
+    LinuxKvm,
     WindowsQemu
 };
 
@@ -87,14 +88,18 @@ struct RuntimeConfig {
     GraphicsMode graphics = GraphicsMode::Auto;
     std::uint32_t ramMiB = 2048;
     std::uint32_t cpuCores = 2;
+    std::uint32_t storageGiB = 8;
     std::uint32_t width = 1280;
     std::uint32_t height = 720;
     std::uint32_t dpi = 240;
     bool enableAdb = true;
     std::uint16_t adbPort = 5555;
     bool allowSoftwareFallback = false;
+    bool headless = false;
+    std::uint32_t maxCrashRestarts = 1;
 
     std::string androidImageDir;
+    std::string diskImagePath;
     std::string dataDir;
     std::string logDir;
     std::string qemuExecutable;
@@ -115,6 +120,7 @@ struct RuntimeConfig {
     switch (backend) {
     case BackendType::Auto:           return "Auto";
     case BackendType::LinuxContainer: return "LinuxContainer";
+    case BackendType::LinuxKvm:       return "LinuxKvm";
     case BackendType::WindowsQemu:    return "WindowsQemu";
     }
     return "Unknown";

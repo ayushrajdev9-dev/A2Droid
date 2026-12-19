@@ -22,10 +22,12 @@ class ResourceMonitor {
 public:
     ResourceMonitor();
 
-    [[nodiscard]] ResourceSnapshot sample();
+    [[nodiscard]] ResourceSnapshot sample(std::int64_t guestPid = 0);
 
 private:
     std::uint64_t lastProcTicks_ = 0;
+    std::uint64_t lastGuestTicks_ = 0;
+    std::int64_t lastGuestPid_ = 0;
     std::chrono::steady_clock::time_point lastSampleTime_;
     std::uint32_t logicalCores_ = 1;
     bool hasPrev_ = false;

@@ -59,6 +59,7 @@ bool parseU32(const std::string& val, std::uint32_t& out) {
 
 BackendType parseBackend(const std::string& val) {
     if (val == "LinuxContainer") return BackendType::LinuxContainer;
+    if (val == "LinuxKvm") return BackendType::LinuxKvm;
     if (val == "WindowsQemu") return BackendType::WindowsQemu;
     return BackendType::Auto;
 }
@@ -130,6 +131,12 @@ Result<void> ConfigStore::validate(const RuntimeConfig& cfg, std::uint32_t maxHo
     if (cfg.cpuCores < 1 || cfg.cpuCores > 128) {
         return Result<void>::err("invalid_cpu", "CPU core count must be between 1 and 128.");
     }
+    if (cfg.storageGiB < 2 || cfg.storageGiB > 512) {
+        return Result<void>::err("invalid_storage", "Storage allocation must be between 2 GiB and 512 GiB.");
+    }
+    if (cfg.maxCrashRestarts > 5) {
+        return Result<void>::err("invalid_restart_limit", "max_crash_restarts must be between 0 and 5.");
+    }
     if (maxHostCores > 0 && cfg.cpuCores > maxHostCores) {
         return Result<void>::err("cpu_exceeds_host", "Configured CPU cores exceed host logical cores.");
     }
@@ -142,8 +149,8 @@ Result<void> ConfigStore::validate(const RuntimeConfig& cfg, std::uint32_t maxHo
     if (cfg.adbPort < 1024) {
         return Result<void>::err("invalid_adb_port", "ADB port must be >= 1024.");
     }
-    if (hasControlChars(cfg.androidImageDir) || hasControlChars(cfg.dataDir) ||
-        hasControlChars(cfg.logDir) || hasControlChars(cfg.qemuExecutable)) {
+    if (hasControlChars(cfg.androidImageDir) || hasControlChars(cfg.diskImagePath) ||
+        hasControlChars(cfg.dataDir) || hasControlChars(cfg.logDir) || hasControlChars(cfg.qemuExecutable)) {
         return Result<void>::err("invalid_path", "Paths must not contain control characters.");
     }
     return Result<void>::ok();
@@ -185,6 +192,18 @@ Result<RuntimeConfig> ConfigStore::load(const std::string& path) {
             if (!parseU32(val, cfg.cpuCores)) {
                 return Result<RuntimeConfig>::err("parse_error", "Invalid cpu_cores value on line " + std::to_string(lineNo));
             }
+        } else if (key == "storage_gib") {
+            if (!parseU32(val, cfg.storageGiB)) {
+                return Result<RuntimeConfig>::err("parse_error", "Invalid storage_gib value on line " + std::to_string(lineNo));
+            }
+        } else if (key == "max_crash_restarts") {
+            if (!parseU32(val, cfg.maxCrashRestarts)) {
+                return Result<RuntimeConfig>::err("parse_error", "Invalid max_crash_restarts value on line " + std::to_string(lineNo));
+            }
+        } else if (key == "headless") {
+            if (!parseBool(val, cfg.headless)) {
+                return Result<RuntimeConfig>::err("parse_error", "Invalid headless value on line " + std::to_string(lineNo));
+            }
         } else if (key == "width") {
             if (!parseU32(val, cfg.width)) {
                 return Result<RuntimeConfig>::err("parse_error", "Invalid width value on line " + std::to_string(lineNo));
@@ -213,6 +232,8 @@ Result<RuntimeConfig> ConfigStore::load(const std::string& path) {
             }
         } else if (key == "android_image_dir") {
             cfg.androidImageDir = val;
+        } else if (key == "disk_image_path") {
+            cfg.diskImagePath = val;
         } else if (key == "data_dir") {
             cfg.dataDir = val;
         } else if (key == "log_dir") {
@@ -256,13 +277,17 @@ Result<void> ConfigStore::save(const std::string& path, const RuntimeConfig& cfg
             << "graphics=" << toString(cfg.graphics) << '\n'
             << "ram_mib=" << cfg.ramMiB << '\n'
             << "cpu_cores=" << cfg.cpuCores << '\n'
+            << "storage_gib=" << cfg.storageGiB << '\n'
             << "width=" << cfg.width << '\n'
             << "height=" << cfg.height << '\n'
             << "dpi=" << cfg.dpi << '\n'
             << "enable_adb=" << (cfg.enableAdb ? "true" : "false") << '\n'
             << "adb_port=" << cfg.adbPort << '\n'
             << "allow_software_fallback=" << (cfg.allowSoftwareFallback ? "true" : "false") << '\n'
+            << "headless=" << (cfg.headless ? "true" : "false") << '\n'
+            << "max_crash_restarts=" << cfg.maxCrashRestarts << '\n'
             << "android_image_dir=" << cfg.androidImageDir << '\n'
+            << "disk_image_path=" << cfg.diskImagePath << '\n'
             << "data_dir=" << cfg.dataDir << '\n'
             << "log_dir=" << cfg.logDir << '\n'
             << "qemu_executable=" << cfg.qemuExecutable << '\n';

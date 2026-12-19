@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(A2Droid
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Ultra-lightweight open-source Android runtime and emulator manager"
     LANGUAGES CXX
 )
@@ -36,10 +36,15 @@ endif()
 set(A2DROID_CORE_SOURCES
     src/core/Logger.cpp
     src/core/Config.cpp
+    src/core/DeviceProfile.cpp
     src/process/ProcessRunner.cpp
+    src/process/ManagedProcess.cpp
     src/monitoring/ResourceMonitor.cpp
+    src/runtime/QmpClient.cpp
+    src/runtime/QemuVmBackend.cpp
     src/runtime/RuntimeManager.cpp
     src/runtime/linux/LinuxContainerBackend.cpp
+    src/runtime/linux/LinuxKvmBackend.cpp
     src/runtime/windows/WindowsQemuBackend.cpp
 )
 
@@ -75,6 +80,7 @@ if(A2DROID_BUILD_UI)
     set(CMAKE_AUTOMOC ON)
     qt_add_executable(a2droid
         ui/main.cpp
+        ui/Icons.hpp
         ui/MainWindow.cpp
         ui/MainWindow.hpp
         ui/Theme.hpp
