@@ -1,0 +1,13 @@
+build/
+build-*/
+CMakeUserPresets.json
+.cache/
+*.o
+*.a
+*.so
+*.exe
+*.log
+*.swp
+*~
+.DS_Store
+compile_commands.json
